@@ -1,0 +1,72 @@
+#!/bin/bash
+# OBS を起動して録画を始める / 録画を止めて OBS を終了する。会議録画.app から呼ばれる。
+#   rec-toggle start   会議録画の設定で OBS を起動して録画を始める（OBS はメニューバーに常駐）
+#   rec-toggle stop    録画を止めて（stop-on-request.lua 経由）から OBS を終了する
+#   rec-toggle preview 録画せずに OBS を起動する（アプリの「録る前に確かめる」用。録画はアプリが websocket で始める）
+#   rec-toggle close   録画していない OBS を終了する（確かめるのをやめたとき）
+# 文字起こしはしない。止めたあとアプリが process.py を起動する。
+set -u
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+MR_HOME="${MR_HOME:-$HOME/Library/Application Support/MeetingRecorder}"
+mkdir -p "$MR_HOME/raw"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+
+obs_pid() { /usr/bin/pgrep -x OBS | head -1; }
+
+# OBS が生の録画ファイルを書き込み用に開いているか（パスは ASCII なので lsof のエスケープに当たらない）
+writing() {
+  local pid; pid="$(obs_pid)"
+  [ -n "$pid" ] && /usr/sbin/lsof -p "$pid" 2>/dev/null | grep -qE "/MeetingRecorder/raw/.*\.mp4$"
+}
+
+launch() {
+  [ -n "$(obs_pid)" ] && return 0
+  rm -f "$MR_HOME/stop-request"
+  # 前回 OBS を強制終了していると、起動時に「セーフモードで起動するか」の確認が出て録画が始まらない。
+  # OBS が動いていないときの run_* は前回の残りなので消す
+  rm -f "$HOME/Library/Application Support/obs-studio/.sentinel/"run_*
+  # 録るディスプレイ（いまのメイン）を OBS の設定に書き直してから起動する（標準ライブラリだけで動く）
+  uv run --no-project --quiet python "$DIR/setup_obs.py" >/dev/null 2>&1
+  /usr/bin/open -g -a OBS --args --profile "会議録画" --collection "会議録画" --minimize-to-tray "$@"
+}
+
+quit_obs() {
+  # OBS 33 は録画を止めたあとでも終了処理（obs_shutdown）で固まることがある。
+  # 録画ファイルは閉じ終わっているので、固まったら強制終了してよい（次の起動時の確認は launch で消す）
+  /usr/bin/osascript -e 'tell application "OBS" to quit' >/dev/null 2>&1
+  for _ in $(seq 1 15); do
+    [ -z "$(obs_pid)" ] && return
+    sleep 1
+  done
+  pid="$(obs_pid)"
+  [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
+}
+
+stop() {
+  [ -z "$(obs_pid)" ] && return 0
+  touch "$MR_HOME/stop-request"
+  for _ in $(seq 1 120); do  # 最大 60 秒待つ
+    writing || break
+    sleep 0.5
+  done
+  if writing; then
+    rm -f "$MR_HOME/stop-request"
+    exit 1
+  fi
+  quit_obs
+}
+
+close() {
+  [ -z "$(obs_pid)" ] && return 0
+  writing && return 1  # 録画中なら閉じない
+  quit_obs
+}
+
+case "${1:-}" in
+  start) launch --startrecording ;;
+  stop) stop ;;
+  preview) launch ;;
+  close) close ;;
+  *) echo "使い方: rec-toggle start|stop|preview|close" >&2; exit 2 ;;
+esac

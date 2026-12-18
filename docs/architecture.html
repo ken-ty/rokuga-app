@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会議録画の技術構成</title>
+<meta name="claude:search" content="Mac で相手主催の会議を録画し、文字起こしして選んだフォルダに置く仕組みの技術構成図と解説。ボタンのアプリ、OBS、エコー除去、whisper、保存先がどうつながるかを縦の流れ図と部品表、押してから届くまでの手順で示す。システム構成図、アーキテクチャ解説。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;700&family=Noto+Sans+JP:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e7e4df,#171513);--ink:light-dark(#141210,#ede9e4);--sub:light-dark(#5b5650,#a8a29b);--panel:light-dark(#fff,#221f1c);--line:light-dark(#cfcac3,#3a3632);--acc:light-dark(#c8371e,#e5583e)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Schibsted Grotesk","Noto Sans JP",system-ui,sans-serif;overflow-x:clip}
+main{max-width:1080px;margin:0 auto;padding:28px 18px 64px}
+h1{font-size:clamp(30px,6vw,46px);line-height:1.12;margin:0 0 14px;font-weight:700}
+h2{font-size:22px;line-height:1.3;margin:48px 0 14px}
+p{max-width:68ch;margin:0 0 12px}
+.lead{font-size:17px;color:var(--ink)}
+.sub{color:var(--sub);font-size:14px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);gap:28px;align-items:start}
+@media(max-width:820px){.hero{grid-template-columns:minmax(0,1fr)}}
+figure{margin:0;background:var(--panel);border-radius:12px;padding:14px}
+figcaption{font-size:14px;color:var(--sub);margin-top:8px}
+svg{display:block;width:100%;height:auto}
+svg text{fill:currentColor;font-family:"Noto Sans JP",sans-serif}
+.box{fill:var(--bg);stroke:currentColor;stroke-width:1.2}
+.obs{fill:var(--acc);stroke:var(--acc)}
+.obs+text,.obs~text.w{fill:#fff}
+.edge{stroke:currentColor;stroke-width:1.4;fill:none}
+.ws{stroke:var(--acc);stroke-dasharray:5 4}
+.mac{fill:none;stroke:var(--line);stroke-width:1.5;stroke-dasharray:6 5}
+.t{font-size:14px;font-weight:700}.s{font-size:11px;fill:var(--sub)!important}.l{font-size:11px}
+.key{display:grid;gap:10px;margin:18px 0 0;padding:0;list-style:none}
+.key li{background:var(--panel);border-radius:10px;padding:12px 14px}
+.key b{display:block}
+table{width:100%;border-collapse:collapse;background:var(--panel);border-radius:10px;overflow:hidden;font-size:15px}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:13px;color:var(--sub);font-weight:600}
+td:first-child{font-weight:700;white-space:nowrap}
+code{font-size:13px;background:var(--bg);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+ol.steps{list-style:none;padding:0;margin:0;display:grid;gap:0;counter-reset:s}
+ol.steps li{counter-increment:s;display:grid;grid-template-columns:44px minmax(0,1fr);gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+ol.steps li::before{content:counter(s);width:34px;height:34px;border-radius:50%;background:var(--ink);color:var(--bg);display:grid;place-items:center;font-weight:700}
+ol.steps li.hot::before{background:var(--acc);color:#fff}
+.tracks{display:grid;gap:10px;background:var(--panel);border-radius:10px;padding:16px}
+.tr{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:12px;align-items:center}
+.bar{display:flex;height:30px;border-radius:6px;overflow:hidden;font-size:13px;font-weight:600}
+.bar span{display:grid;place-items:center;color:#fff}
+.r{background:#2f6fb3}.m{background:#2f8a5b}
+.why{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.why div{background:var(--panel);border-radius:10px;padding:14px}
+.why b{display:block;margin-bottom:4px}
+.scroll{display:flex;gap:16px;overflow-x:auto;white-space:nowrap;font-size:14px;margin:18px 0 0;padding-bottom:4px}
+.scroll a{color:var(--ink)}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 12px;padding-inline-start:calc(8em + 12px);text-align:start;white-space:normal}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--sub);font-weight:600}.stack td:empty{display:none}}
+</style><script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<main>
+<section class="hero">
+<div>
+<h1>ボタンはアプリ、録るのは OBS、文字にするのは whisper</h1>
+<p class="lead">会議録画.app は録画をしません。ボタンと表示だけを持ち、実際の録画は OBS という録画ソフトに任せています。生の録画はアプリ専用の場所に置かれ、止めるとアプリが文字起こしを起動して、選んだ保存先へ「日付 時刻 会議名」のフォルダとして移します。</p>
+<p>役割が分かれているので、アプリを閉じても録画は止まりません。常駐の仕組みは使わず、全部アプリの中で閉じています。文字起こしはこの Mac の中で行い、会議の音声を外部のサービスに送りません。</p>
+<ul class="key">
+<li><b>録る</b>会議録画.app → rec-toggle → OBS。画面・相手の声・自分の声を 1 本の mp4 に</li>
+<li><b>置く</b>生の録画はアプリ専用の <code>raw/</code> へ。会議名は横の .json に。OBS が書き終えるまで誰も触らない</li>
+<li><b>文字にする</b>止めたらアプリが process.py を起動し、エコーを消してから whisper で［相手］［自分］付きの文字起こし</li>
+<li><b>届く</b>会議名を付けて、選んだ保存先へ mp4・txt・srt を移す。名前はあとからアプリで変えられる</li>
+</ul>
+</div>
+<figure>
+<svg viewBox="0 0 360 690" role="img" aria-label="会議録画.app から rec-toggle を通して OBS を起動し、OBS が画面と 2 つの音をアプリ専用の raw に mp4 で書く。止めるとアプリが process.py を起動し、エコー除去と whisper で文字起こしして保存先へ移す。OBS は websocket でアプリに映像と音量を返す。">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#c8371e"/></marker></defs>
+<rect class="mac" x="3" y="4" width="354" height="598" rx="12"/>
+<text class="s" x="14" y="24">この Mac の中</text>
+
+<rect class="box" x="125" y="36" width="150" height="46" rx="8"/>
+<text class="t" x="200" y="56" text-anchor="middle">会議録画.app</text>
+<text class="s" x="200" y="73" text-anchor="middle">ボタンと表示だけ</text>
+<line class="edge" x1="200" y1="82" x2="200" y2="117" marker-end="url(#a)"/>
+<text class="l" x="208" y="104">start / stop</text>
+
+<rect class="box" x="125" y="120" width="150" height="46" rx="8"/>
+<text class="t" x="200" y="140" text-anchor="middle">rec-toggle</text>
+<text class="s" x="200" y="157" text-anchor="middle">OBS を起動・停止</text>
+<line class="edge" x1="200" y1="166" x2="200" y2="193" marker-end="url(#a)"/>
+<text class="l" x="208" y="184">起動・終了</text>
+
+<rect class="obs" x="125" y="196" width="150" height="70" rx="8"/>
+<text class="t w" x="200" y="226" text-anchor="middle" style="fill:#fff">OBS</text>
+<text class="l w" x="200" y="246" text-anchor="middle" style="fill:#fff">画面と音を mp4 に</text>
+
+<rect class="box" x="10" y="194" width="92" height="22" rx="5"/><text class="l" x="56" y="209" text-anchor="middle">画面</text>
+<rect class="box" x="10" y="222" width="92" height="22" rx="5"/><text class="l" x="56" y="237" text-anchor="middle">相手の声</text>
+<rect class="box" x="10" y="250" width="92" height="22" rx="5"/><text class="l" x="56" y="265" text-anchor="middle">自分の声</text>
+<line class="edge" x1="102" y1="205" x2="123" y2="215" marker-end="url(#a)"/>
+<line class="edge" x1="102" y1="233" x2="123" y2="233" marker-end="url(#a)"/>
+<line class="edge" x1="102" y1="261" x2="123" y2="250" marker-end="url(#a)"/>
+
+<path class="edge ws" d="M275 216 H318 V59 H279" marker-end="url(#ar)"/>
+<text class="l" transform="translate(332 140) rotate(90)" text-anchor="middle" style="fill:#c8371e">映像・音量（websocket）</text>
+
+<line class="edge" x1="200" y1="266" x2="200" y2="305" marker-end="url(#a)"/>
+<text class="l" x="208" y="291">mp4（音声 3 本）</text>
+
+<rect class="box" x="125" y="308" width="150" height="46" rx="8"/>
+<text class="t" x="200" y="328" text-anchor="middle">raw/（アプリ専用）</text>
+<text class="s" x="200" y="345" text-anchor="middle">生の録画と会議名</text>
+<line class="edge" x1="200" y1="354" x2="200" y2="393" marker-end="url(#a)"/>
+<text class="l" x="208" y="379">取り出す</text>
+
+<rect class="box" x="8" y="396" width="96" height="46" rx="8"/>
+<text class="t" x="56" y="416" text-anchor="middle">アプリ</text>
+<text class="s" x="56" y="433" text-anchor="middle">止めたら起動</text>
+<line class="edge" x1="104" y1="419" x2="123" y2="419" marker-end="url(#a)"/>
+<text class="l" x="114" y="390" text-anchor="middle">起こす</text>
+
+<rect class="box" x="125" y="396" width="150" height="46" rx="8"/>
+<text class="t" x="200" y="416" text-anchor="middle">process.py</text>
+<text class="s" x="200" y="433" text-anchor="middle">文字起こし・移動</text>
+
+<line class="edge" x1="160" y1="442" x2="118" y2="476" marker-end="url(#a)"/>
+<text class="l" x="104" y="462" text-anchor="end">自分の声</text>
+<line class="edge" x1="240" y1="442" x2="282" y2="476" marker-end="url(#a)"/>
+<text class="l" x="268" y="458">相手と自分</text>
+<rect class="box" x="30" y="478" width="150" height="46" rx="8"/>
+<text class="t" x="105" y="498" text-anchor="middle">エコー除去</text>
+<text class="s" x="105" y="515" text-anchor="middle">WebRTC AEC3</text>
+<rect class="box" x="220" y="478" width="128" height="46" rx="8"/>
+<text class="t" x="284" y="498" text-anchor="middle">whisper</text>
+<text class="s" x="284" y="515" text-anchor="middle">Mac の GPU で文字に</text>
+
+<line class="edge" x1="200" y1="442" x2="200" y2="545" marker-end="url(#a)"/>
+<text class="l" x="200" y="540" text-anchor="middle" dx="-34">移す</text>
+<rect class="box" x="110" y="548" width="180" height="46" rx="8"/>
+<text class="t" x="200" y="568" text-anchor="middle">保存先（選べる）</text>
+<text class="s" x="200" y="585" text-anchor="middle">mp4・txt・srt</text>
+
+<line class="edge" x1="200" y1="594" x2="200" y2="633" marker-end="url(#a)"/>
+<text class="l" x="208" y="620">保存先がドライブなら同期</text>
+<rect class="box" x="90" y="636" width="220" height="44" rx="22" style="stroke-dasharray:4 3"/>
+<text class="t" x="200" y="663" text-anchor="middle">クラウド（任意）</text>
+</svg>
+<figcaption>点線の枠の中は全部この Mac で動きます。外に出るのは、保存先をクラウドのフォルダにしたときの同期だけです。赤い点線は「録る前に確かめる」と録画中の音量計が使う経路です。</figcaption>
+</figure>
+</section>
+
+<nav class="scroll"><a href="#parts">部品</a><a href="#flow">押してから届くまで</a><a href="#tracks">音声の 3 本</a><a href="#aec">エコー除去</a><a href="#check">確かめる画面</a><a href="#why">なぜこの形か</a><a href="#traps">踏んだ罠</a><a href="#where">置き場所</a></nav>
+
+<h2 id="parts">部品は 8 つ。自分で書いたのは 6 つ</h2>
+<table class="stack">
+<thead><tr><th>部品</th><th>何をするか</th><th>中身</th></tr></thead>
+<tbody>
+<tr><td>会議録画.app</td><td>録画ボタン、会議名、確かめる画面、最近の録画と名前の変更、保存先の設定。止めたら文字起こしを起動する。録画そのものはしない</td><td>Swift（SwiftUI）で自作。<code>app/</code>。下の engine 一式を中に同梱</td></tr>
+<tr><td>rec-toggle</td><td>OBS を録画つきで起動する／録画を止めて終了する。確かめるときは録画なしで起動する</td><td>シェルスクリプトで自作。<code>engine/</code></td></tr>
+<tr><td>OBS Studio 33</td><td>画面・Mac から出る音・マイクを同時に録り、mp4 に書く</td><td>無料の録画ソフト。インストール時に Homebrew で入る</td></tr>
+<tr><td>stop-on-request.lua</td><td>OBS の中で動き、合図のファイルが置かれたら録画を止める</td><td>Lua で自作</td></tr>
+<tr><td>setup_obs.py</td><td>OBS の設定（録る画面、音声の分け方、画質）を書く。録画のたびにメイン画面を指定し直す</td><td>Python で自作</td></tr>
+<tr><td>aec.py</td><td>マイクの音から、スピーカーから回り込んだ相手の声を消す</td><td>Python で自作。WebRTC AEC3（LiveKit）を使う</td></tr>
+<tr><td>process.py</td><td>文字起こし、保存先への移動、通知</td><td>Python で自作。uv で動かす</td></tr>
+<tr><td>whisper</td><td>音声を日本語の文字にする。時刻つき</td><td>mlx-whisper（large-v3-turbo）。Apple の GPU 向け</td></tr>
+</tbody>
+</table>
+
+<h2 id="flow">押してから届くまで、6 段</h2>
+<ol class="steps">
+<li class="hot"><div><b>押す</b><br>会議名を入れて（空なら「会議」）押すと、アプリが <code>rec-toggle start</code> を呼ぶ。rec-toggle はいまのメイン画面を OBS の設定に書いてから、OBS を録画つきでメニューバーに起動する。</div></li>
+<li><div><b>録画中</b><br>OBS がアプリ専用の <code>raw/</code> に mp4 を書き続ける。アプリはそれを見て「録画中」と経過時間を出し、会議名を横の .json に書く。録画中に名前を変えてもよい。</div></li>
+<li class="hot"><div><b>止める</b><br>rec-toggle が合図のファイルを置く → OBS の中の Lua が録画を止める → ファイルが閉じたのを確かめてから OBS を終了する。固まったら強制終了する。</div></li>
+<li><div><b>起動する</b><br>書き終わった録画があるので、アプリが process.py を起動する。アプリを閉じていても処理は最後まで続き、残りは次に開いたときに処理する。</div></li>
+<li><div><b>文字にする</b><br>3 本目（自分）から相手の声の回り込みを消してから、2 本目（相手）と 3 本目を別々に whisper にかけ、行ごとに［相手］［自分］を付けて時刻順に並べる。</div></li>
+<li class="hot"><div><b>届ける</b><br>保存先に「日付 時刻 会議名」のフォルダを作って mp4・txt・srt を移し、通知を出す。名前はあとからアプリの鉛筆で変えられる（フォルダ名・中のファイル名・文字起こしの 1 行目がそろって変わる）。</div></li>
+</ol>
+
+<h2 id="tracks">音声を 3 本に分けて録るから、話者が分かる</h2>
+<p>whisper は誰が話したかを区別できません。そこで OBS の段階で、相手の声と自分の声を別々のトラックにも書いておきます。1 本目は普通に再生するための混ぜた音です。</p>
+<div class="tracks">
+<div class="tr"><span>1 本目</span><div class="bar"><span class="r" style="width:50%">相手</span><span class="m" style="width:50%">自分</span></div></div>
+<div class="tr"><span>2 本目</span><div class="bar"><span class="r" style="width:100%">相手だけ → ［相手］</span></div></div>
+<div class="tr"><span>3 本目</span><div class="bar"><span class="m" style="width:100%">自分だけ → ［自分］</span></div></div>
+</div>
+<p class="sub" style="margin-top:10px">相手側が何人いても［相手］にまとまります。</p>
+
+<h2 id="aec">スピーカーで聞いても二重にならないよう、エコーを消す</h2>
+<p>スピーカーで聞くと、相手の声がマイクにも入ります。会議アプリ（Meet・Zoom・Discord）は通話の中でこれを消していますが、OBS が録るのは消す前のマイクの音です。そこで文字起こしの前に、2 本目（相手）をお手本にして、3 本目（自分）から同じ形の成分を引き算します。中身は WebRTC のエコーキャンセル（AEC3）で、<code>aec.py</code> が LiveKit の Python パッケージ経由で使っています。</p>
+<div class="tracks">
+<div class="tr"><span>消す前</span><div class="bar"><span class="m" style="width:45%">自分</span><span class="r" style="width:55%;opacity:.55">回り込んだ相手</span></div></div>
+<div class="tr"><span>消した後</span><div class="bar"><span class="m" style="width:45%">自分</span></div></div>
+</div>
+<p class="sub" style="margin-top:10px">試験では回り込みが約 30 dB 下がり、自分の声はそのまま残りました。録画は全部手元にあるので、先頭を一度空回しして部屋の響きを覚えさせてから本番をかけます。1 時間の会議で約 30 秒。消し残しは、時刻と文が重なる行を［自分］から落として拾います。</p>
+
+<h2 id="check">確かめる画面は、録画しない OBS をのぞいている</h2>
+<p>「録る前に確かめる」を押すと、OBS を録画なしで起動します。アプリは OBS の外部操作の口（websocket、4455 番、パスワード必須）につなぎ、2 秒ごとの映像と、音源ごとの音量を受け取って表示します。許可の有無は、OBS が起動時に書くログから読みます。音の出口や空き容量は、アプリが macOS に直接聞いています。そのまま赤いボタンを押すと、同じ OBS に「録画開始」を送ります。</p>
+
+<h2 id="why">なぜこの形か</h2>
+<div class="why">
+<div><b>録画は OBS に任せた</b>画面・Mac の音・マイクを同時に録れて、無料で、macOS の画面収録の仕組みに対応しています。QuickTime では Mac から出る音が録れません。</div>
+<div><b>アプリは録らない</b>録画を別のプログラムにしたので、アプリを閉じても落ちても録画は続きます。開き直すと録画中の表示に戻ります。</div>
+<div><b>途中で落ちても残る mp4</b>OBS の hybrid MP4 という形式で書いています。Mac が落ちても、そこまでは再生できます。</div>
+<div><b>文字起こしは Mac の中</b>相手の会議の音声を外部のサービスに送りません。費用もかかりません。1 時間の会議でも数分で終わります。</div>
+<div><b>アプリの中で閉じる</b>常駐の仕組み（launchd）もカレンダー連携も使いません。依存は OBS・ffmpeg・uv の 3 つで、インストール時に Homebrew で一緒に入ります。</div>
+<div><b>生の録画は見えない場所に</b>処理前の録画はアプリ専用のフォルダに置き、処理が済んだものだけを保存先に出します。失敗した録画もそこに残り、アプリから再試行できます。</div>
+</div>
+
+<h2 id="traps">踏んだ罠と、いまの対策</h2>
+<table class="stack">
+<thead><tr><th>症状</th><th>原因</th><th>対策</th></tr></thead>
+<tbody>
+<tr><td>映像が真っ黒</td><td>OBS に録る画面が指定されていなかった</td><td>録画のたびにメイン画面の ID を書く</td></tr>
+<tr><td>止めると固まる</td><td>OBS 33 は録画中に終了すると、終了処理で止まる</td><td>先に録画を止め、ファイルが閉じたのを見てから終了。固まれば強制終了</td></tr>
+<tr><td>次に押しても始まらない</td><td>強制終了の跡が残り、起動時に確認画面が出ていた</td><td>起動前にその跡を消す</td></tr>
+<tr><td>無音に謎の文</td><td>whisper は無音にも文を作ることがある</td><td>無音を飛ばす設定と、話していない確率の高い行を落とす</td></tr>
+</tbody>
+</table>
+
+<h2 id="where">置き場所</h2>
+<table class="stack">
+<thead><tr><th>もの</th><th>場所</th></tr></thead>
+<tbody>
+<tr><td>コード</td><td>GitHub の ken-ty/rokuga-app（MIT）</td></tr>
+<tr><td>アプリ</td><td><code>~/Applications/会議録画.app</code></td></tr>
+<tr><td>生の録画</td><td><code>~/Library/Application Support/MeetingRecorder/raw</code>（失敗したものは .failed と一緒に残る）</td></tr>
+<tr><td>保存先</td><td>アプリで選ぶ（既定は <code>~/Movies/会議録画</code>）</td></tr>
+<tr><td>ログ</td><td><code>~/Library/Application Support/MeetingRecorder/process.log</code></td></tr>
+<tr><td>OBS の設定</td><td>プロファイルとシーン「会議録画」。元の「無題」はそのまま</td></tr>
+</tbody>
+</table>
+</main>
+</body>
+</html>
