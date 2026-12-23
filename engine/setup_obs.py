@@ -1,9 +1,15 @@
 """OBS に「会議録画」のプロファイルとシーンコレクションを書く。OBS を終了してから実行する。
 
-録るもの: メインディスプレイ全体、Mac が鳴らす音（相手の声）、既定のマイク（自分の声）。
+録るもの: 映像（下の 3 つのどれか）、Mac が鳴らす音（相手の声）、既定のマイク（自分の声）。
+映像は環境変数 MR_MODE で選ぶ（会議録画.app が渡す）。
+  screen  ディスプレイ全体（既定）。MR_DISPLAY にディスプレイの UUID、空ならメインディスプレイ
+  camera  Web カメラ。MR_CAMERA にカメラの uniqueID（AVCaptureDevice）
+  audio   映像なし（黒い画面のまま録り、process.py が音声だけの .m4a にする）
 出力: ~/Library/Application Support/MeetingRecorder/raw に hybrid MP4（落ちても途中まで残る形式）。H.264 はハードウェア。
 音声は 3 本（相手＋自分 / 相手 / 自分）。
 """
+
+from __future__ import annotations
 
 import json
 import os
@@ -108,10 +114,25 @@ def main_display_uuid() -> str:
     return buf.value.decode()
 
 
-def scene_collection() -> dict:
-    screen = source("画面", "screen_capture", {"type": 0, "display_uuid": main_display_uuid(), "show_cursor": True})
+def video_source(mode: str) -> dict | None:
+    """録る映像の音源。音声だけなら None"""
+    if mode == "camera":
+        # 1280x720 で足りる。カメラ側のマイク（iPhone など）は使わない（自分の声はマイクの音源で録る）
+        return source("カメラ", "macos-avcapture", {
+            "device": os.environ.get("MR_CAMERA", ""), "use_preset": True,
+            "preset": "AVCaptureSessionPreset1280x720", "enable_audio": False,
+        }, mixers=0)
+    if mode == "audio":
+        return None
+    display = os.environ.get("MR_DISPLAY") or main_display_uuid()
+    return source("画面", "screen_capture", {"type": 0, "display_uuid": display, "show_cursor": True})
+
+
+def scene_collection(mode: str) -> dict:
     desktop = source("相手の声（Mac の音）", "sck_audio_capture", {"type": 0}, mixers=TRACK_REMOTE)
-    items = [item(screen, 1, True), item(desktop, 2, False)]
+    video = video_source(mode)
+    srcs = [video, desktop] if video else [desktop]
+    items = [item(s, i, s is video) for i, s in enumerate(srcs, 1)]
     scene = source("会議", "scene", {"id_counter": len(items), "custom_size": False, "items": items}, mixers=0)
     mic = source("自分の声（マイク）", "coreaudio_input_capture", {"device_id": "default"}, mixers=TRACK_MIC)
     return {
@@ -119,7 +140,7 @@ def scene_collection() -> dict:
         "AuxAudioDevice1": mic,
         "current_scene": "会議", "current_program_scene": "会議",
         "scene_order": [{"name": "会議"}],
-        "sources": [scene, screen, desktop],
+        "sources": [scene, *srcs],
         "groups": [], "transitions": [], "current_transition": "Fade",
         "transition_duration": 300, "quick_transitions": [], "saved_projectors": [],
         "modules": {"scripts-tool": [{"path": str(STOP_SCRIPT), "settings": {}}]},
@@ -160,7 +181,10 @@ def main() -> None:
     (prof / "basic.ini").write_text(PROFILE_INI, encoding="utf-8")
     (prof / "recordEncoder.json").write_text(json.dumps(RECORD_ENCODER), encoding="utf-8")
     scenes = OBS / "basic/scenes" / f"{NAME}.json"
-    scenes.write_text(json.dumps(scene_collection(), ensure_ascii=False, indent=2), encoding="utf-8")
+    mode = os.environ.get("MR_MODE", "screen")
+    if mode not in ("screen", "camera", "audio"):
+        mode = "screen"
+    scenes.write_text(json.dumps(scene_collection(mode), ensure_ascii=False, indent=2), encoding="utf-8")
     user_ini = OBS / "user.ini"
     set_ini(user_ini, "General", "ConfirmOnExit", "false")  # 終了＝録画停止なので確認を出さない
     ws = enable_websocket()

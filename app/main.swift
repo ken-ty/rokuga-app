@@ -49,9 +49,12 @@ func readTitle(_ video: URL) -> String {
     return t
 }
 
-func writeTitle(_ video: URL, _ title: String) {
+/// 録画の横の .json（{"title": ..., "mode": ...}）に書き足す。process.py が読む
+func writeMeta(_ video: URL, _ values: [String: String]) {
     let meta = video.deletingPathExtension().appendingPathExtension("json")
-    if let data = try? JSONSerialization.data(withJSONObject: ["title": title]) {
+    var obj = (try? Data(contentsOf: meta)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    obj.merge(values) { _, new in new }
+    if let data = try? JSONSerialization.data(withJSONObject: obj) {
         try? data.write(to: meta)
     }
 }
@@ -64,7 +67,18 @@ final class Recorder: ObservableObject {
     @Published var pending: [RawItem] = []
     @Published var error: String?
     /// 次に録る（録画中なら今の）会議の名前。空なら「会議」
-    @Published var title = "" { didSet { if let v = liveVideo { writeTitle(v, title) } } }
+    @Published var title = "" { didSet { if let v = liveVideo { writeMeta(v, ["title": title]) } } }
+    /// 何を録るか。アプリを開くたびに「画面」から始める
+    @Published var mode: RecMode = .screen { didSet { if mode != oldValue { optionsChanged() } } }
+    /// 録るディスプレイ・カメラ。つながっていなければメインのディスプレイ・最初のカメラを使う
+    @Published var displayID = UserDefaults.standard.string(forKey: "display") ?? "" {
+        didSet { UserDefaults.standard.set(displayID, forKey: "display"); if displayID != oldValue { optionsChanged() } }
+    }
+    @Published var cameraID = UserDefaults.standard.string(forKey: "camera") ?? "" {
+        didSet { UserDefaults.standard.set(cameraID, forKey: "camera"); if cameraID != oldValue { optionsChanged() } }
+    }
+    @Published var displays: [Display] = []
+    @Published var cameras: [Camera] = []
     @Published var outputDir: URL {
         didSet { UserDefaults.standard.set(outputDir.path, forKey: "outputDir") }
     }
@@ -80,10 +94,13 @@ final class Recorder: ObservableObject {
     private var busy = false  // rec-toggle が走っている間
     private var startedAt: Date?
     private var liveVideo: URL?
+    /// 録り終えた録画。止めた直後は最終更新が新しいので、次の録画と取り違えないよう除く
+    private var finished: Set<URL> = []
     private var processor: Process?
     private var lastProcessStart = Date.distantPast
     private var timer: Timer?
     private var bag: AnyCancellable?
+    private var needsReload = false  // 確かめている途中で録るものが変わった
 
     init() {
         let saved = UserDefaults.standard.string(forKey: "outputDir")
@@ -95,6 +112,7 @@ final class Recorder: ObservableObject {
         } else if uvPath() == nil {
             error = "uv が入っていません。brew install uv で入れてください"
         }
+        refreshDevices()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -106,6 +124,20 @@ final class Recorder: ObservableObject {
     }
 
     var isRecording: Bool { if case .recording = phase { return true }; return false }
+    /// 録るものを選べるか（録画の前後だけ）
+    var canChoose: Bool { phase == .idle || phase == .processing }
+    var display: Display? { displays.first { $0.uuid == displayID } ?? displays.first { $0.isMain } ?? displays.first }
+    var camera: Camera? { cameras.first { $0.id == cameraID } ?? cameras.first }
+
+    private func refreshDevices() {
+        let d = Display.all(), c = Camera.all()
+        if d != displays { displays = d }
+        if c != cameras { cameras = c }
+    }
+
+    private func optionsChanged() {
+        if checking { needsReload = true }
+    }
     var isProcessing: Bool { processor?.isRunning == true }
 
     /// 書き込まれている最中の生の録画（最終更新が 5 秒以内）
@@ -113,7 +145,7 @@ final class Recorder: ObservableObject {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey]
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: rawDir, includingPropertiesForKeys: keys) else { return nil }
-        for f in files where f.pathExtension == "mp4" {
+        for f in files where f.pathExtension == "mp4" && !finished.contains(f) {
             guard let v = try? f.resourceValues(forKeys: Set(keys)),
                   let m = v.contentModificationDate, Date().timeIntervalSince(m) < 5 else { continue }
             return (f, v.creationDate ?? m)
@@ -147,15 +179,27 @@ final class Recorder: ObservableObject {
         if let (video, _) = live, liveVideo != video {
             // 録画が始まった。会議名を録画の横に書いておく（process.py が読む）
             liveVideo = video
-            writeTitle(video, title)
-        } else if live == nil, liveVideo != nil {
+            writeMeta(video, ["title": title, "mode": mode.rawValue])
+        } else if live == nil, let done = liveVideo {
+            finished.insert(done)
             liveVideo = nil
             title = ""  // 次の会議に備えて空にする
         }
         let items = scanRaw(excluding: live?.0)
         if items != pending { pending = items }
+        if !isRecording && Int(now.timeIntervalSince1970) % 3 == 0 { refreshDevices() }
 
         if busy { return }
+        if needsReload && checking && running && canChoose {
+            // 確かめている OBS を、新しい録るもので起動し直す
+            needsReload = false
+            perms = ObsPermissions()
+            checkSince = Date()
+            obs.resetHeard()
+            obs.screenshot = nil
+            run("reload", showing: phase)
+            return
+        }
         if let (_, since) = live {
             startedAt = nil
             phase = .recording(since: since)
@@ -181,7 +225,7 @@ final class Recorder: ObservableObject {
 
     private func refreshChecks() {
         if obs.connected && Int(now.timeIntervalSince1970) % 2 == 0 { obs.refreshScreenshot() }
-        if perms.screen == nil || perms.mic == nil { perms = ObsPermissions.read(since: checkSince) }
+        if perms.screen == nil || perms.mic == nil || perms.camera == nil { perms = ObsPermissions.read(since: checkSince) }
         output = AudioDevice.defaultDevice(input: false)
         input = AudioDevice.defaultDevice(input: true)
         outputVisible = FileManager.default.fileExists(atPath: outputDir.path)
@@ -194,7 +238,9 @@ final class Recorder: ObservableObject {
         case .recording, .starting:
             run("stop", showing: .stopping)
         default:
-            if obsRunning && obs.connected {
+            if needsReload {
+                error = "OBS を起動し直しています。数秒待ってからもう一度押してください"
+            } else if obsRunning && obs.connected {
                 // 確かめるために起動した OBS で、そのまま録画を始める
                 checking = false
                 startedAt = Date()
@@ -230,6 +276,9 @@ final class Recorder: ObservableObject {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(home.path)/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["MR_HOME"] = appHome.path
+        env["MR_MODE"] = mode.rawValue  // 録るもの（engine/setup_obs.py）
+        env["MR_DISPLAY"] = display?.uuid ?? ""
+        env["MR_CAMERA"] = camera?.id ?? ""
         return env
     }
 
@@ -301,7 +350,7 @@ final class Recorder: ObservableObject {
     }
 
     func setPendingTitle(_ item: RawItem, _ newTitle: String) {
-        writeTitle(item.video, newTitle)
+        writeMeta(item.video, ["title": newTitle])
         refresh()
     }
 
@@ -311,7 +360,7 @@ final class Recorder: ObservableObject {
         let fm = FileManager.default
         let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         // 中のファイルの名前の元（フォルダ名は重複よけに「 (2)」が付くことがあるので、動画のファイル名から取る）
-        let oldLabel = files.first { $0.pathExtension == "mp4" }?.deletingPathExtension().lastPathComponent
+        let oldLabel = files.first { ["mp4", "m4a"].contains($0.pathExtension) }?.deletingPathExtension().lastPathComponent
             ?? folder.lastPathComponent
         let ns = oldLabel as NSString
         let prefix = labelPrefix.firstMatch(in: oldLabel, range: NSRange(location: 0, length: ns.length))
@@ -387,6 +436,47 @@ struct RecordButton: View {
     }
 }
 
+// MARK: - 録るものを選ぶ
+
+struct ModePicker: View {
+    @ObservedObject var rec: Recorder
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Picker("録るもの", selection: $rec.mode) {
+                ForEach(RecMode.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 280)
+
+            // 2 つ以上あるときだけ、どれを録るか選ばせる
+            if rec.mode == .screen && rec.displays.count > 1 {
+                Picker("録る画面", selection: Binding(get: { rec.display?.uuid ?? "" }, set: { rec.displayID = $0 })) {
+                    ForEach(rec.displays, id: \.uuid) { d in
+                        Text(d.isMain ? "\(d.name)（メイン）" : d.name).tag(d.uuid)
+                    }
+                }
+                .frame(width: 280)
+            }
+            if rec.mode == .camera {
+                if rec.cameras.count > 1 {
+                    Picker("カメラ", selection: Binding(get: { rec.camera?.id ?? "" }, set: { rec.cameraID = $0 })) {
+                        ForEach(rec.cameras, id: \.id) { Text($0.name).tag($0.id) }
+                    }
+                    .frame(width: 280)
+                } else if rec.cameras.isEmpty {
+                    Text("カメラが見つかりません").font(.caption).foregroundStyle(.red)
+                }
+                Text("対面の会議では、その場の声はマイクから入るので［自分］として書かれます")
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .frame(width: 280).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(!rec.canChoose)
+    }
+}
+
 // MARK: - 確かめる画面の部品
 
 /// ok: true=大丈夫 / false=要対応 / nil=まだ分からない
@@ -456,26 +546,40 @@ struct CheckPanel: View {
                 Button("閉じる") { rec.endCheck() }.controlSize(.small)
             }
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.85))
-                if let img = obs.screenshot {
-                    Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
-                } else {
-                    VStack(spacing: 6) {
-                        ProgressView().controlSize(.small).tint(.white)
-                        Text(obs.connected ? "映像を待っています" : "OBS を起動しています…")
-                            .font(.caption).foregroundStyle(.white.opacity(0.8))
+            if rec.mode == .audio {
+                CheckRow(ok: true, title: "音声だけを録ります", detail: "映像は残しません。保存先には音声（.m4a）と文字起こしが入ります")
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.85))
+                    if let img = obs.screenshot {
+                        Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
+                    } else {
+                        VStack(spacing: 6) {
+                            ProgressView().controlSize(.small).tint(.white)
+                            Text(obs.connected ? "映像を待っています" : "OBS を起動しています…")
+                                .font(.caption).foregroundStyle(.white.opacity(0.8))
+                        }
                     }
                 }
+                .frame(width: 324, height: 182)  // 窓の幅 400 − 余白。16:9
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                Text(rec.mode == .camera
+                     ? "これが録られる映像です（\(rec.camera?.name ?? "カメラ")。2 秒ごとに更新）"
+                     : "これが録られる映像です（\(rec.display?.name ?? "ディスプレイ") 全体。2 秒ごとに更新）")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            .frame(width: 324, height: 182)  // 窓の幅 400 − 余白。16:9
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            Text("これが録られる映像です（メインのディスプレイ全体。2 秒ごとに更新）")
-                .font(.caption).foregroundStyle(.secondary)
 
             CheckRow(ok: rec.perms.screen, title: "画面収録の許可（OBS）",
-                     detail: rec.perms.screen == false ? "無いと映像が真っ黒になり、相手の声も入りません" : nil,
+                     detail: rec.perms.screen == false
+                        ? (rec.mode == .screen ? "無いと映像が真っ黒になり、相手の声も入りません" : "無いと相手の声（Mac から出る音）が入りません")
+                        : nil,
                      fixLabel: "設定を開く", fix: { openPrivacy("Privacy_ScreenCapture") })
+            if rec.mode == .camera {
+                // 初めてのときは OBS がカメラを開いた時点で許可の窓が出る。ログの結果は次の起動まで変わらない
+                CheckRow(ok: rec.perms.camera == true ? true : (obs.screenshot == nil ? nil : false), title: "カメラの許可（OBS）",
+                         detail: rec.perms.camera == true ? nil : "許可を求める窓が出たら「許可」を押してください。映像が黒いままなら設定で OBS を許可します",
+                         warnOnly: true, fixLabel: "設定を開く", fix: { openPrivacy("Privacy_Camera") })
+            }
             CheckRow(ok: rec.perms.mic, title: "マイクの許可（OBS）",
                      fixLabel: "設定を開く", fix: { openPrivacy("Privacy_Microphone") })
 
@@ -572,7 +676,12 @@ struct ContentView: View {
 
     var status: (String, String) {
         switch rec.phase {
-        case .idle: return ("待機中", "ボタンで画面・相手の声・マイクを録り始めます")
+        case .idle:
+            switch rec.mode {
+            case .screen: return ("待機中", "ボタンで画面・相手の声・マイクを録り始めます")
+            case .camera: return ("待機中", "ボタンでカメラ・相手の声・マイクを録り始めます")
+            case .audio: return ("待機中", "ボタンで相手の声とマイクだけを録り始めます")
+            }
         case .starting: return ("起動しています…", "OBS をメニューバーに起動して録画を始めます")
         case .recording(let since): return (clock(rec.now.timeIntervalSince(since)), "録画中。止めるときはもう一度押します")
         case .stopping: return ("止めています…", "録画ファイルを閉じて OBS を終了します")
@@ -594,6 +703,8 @@ struct ContentView: View {
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.center)
                 .frame(width: 280)
+
+            ModePicker(rec: rec)
 
             RecordButton(rec: rec)
 

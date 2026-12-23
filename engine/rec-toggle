@@ -4,6 +4,8 @@
 #   rec-toggle stop    録画を止めて（stop-on-request.lua 経由）から OBS を終了する
 #   rec-toggle preview 録画せずに OBS を起動する（アプリの「録る前に確かめる」用。録画はアプリが websocket で始める）
 #   rec-toggle close   録画していない OBS を終了する（確かめるのをやめたとき）
+#   rec-toggle reload  録画していない OBS を閉じて preview で起動し直す（確かめる途中で録るものを変えたとき）
+# 録るもの（画面 / カメラ / 音声だけ、どの画面か）は環境変数 MR_MODE・MR_DISPLAY・MR_CAMERA で渡す（setup_obs.py）。
 # 文字起こしはしない。止めたあとアプリが process.py を起動する。
 set -u
 
@@ -26,7 +28,7 @@ launch() {
   # 前回 OBS を強制終了していると、起動時に「セーフモードで起動するか」の確認が出て録画が始まらない。
   # OBS が動いていないときの run_* は前回の残りなので消す
   rm -f "$HOME/Library/Application Support/obs-studio/.sentinel/"run_*
-  # 録るディスプレイ（いまのメイン）を OBS の設定に書き直してから起動する（標準ライブラリだけで動く）
+  # 録るもの（モード・ディスプレイ・カメラ）を OBS の設定に書き直してから起動する（標準ライブラリだけで動く）
   uv run --no-project --quiet python "$DIR/setup_obs.py" >/dev/null 2>&1
   /usr/bin/open -g -a OBS --args --profile "会議録画" --collection "会議録画" --minimize-to-tray "$@"
 }
@@ -68,5 +70,6 @@ case "${1:-}" in
   stop) stop ;;
   preview) launch ;;
   close) close ;;
-  *) echo "使い方: rec-toggle start|stop|preview|close" >&2; exit 2 ;;
+  reload) close && launch ;;
+  *) echo "使い方: rec-toggle start|stop|preview|close|reload" >&2; exit 2 ;;
 esac
