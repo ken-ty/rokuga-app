@@ -91,6 +91,36 @@ struct ContentView: View {
     }
 }
 
+/// 音声だけのときの再生ボタン（動画の枠を出さない）
+private struct AudioControls: View {
+    let player: AVPlayer
+    @State private var playing = false
+
+    var body: some View {
+        HStack(spacing: 28) {
+            Button { seek(-15) } label: { Image(systemName: "gobackward.15") }
+            Button {
+                playing ? player.pause() : player.play()
+                playing.toggle()
+            } label: { Image(systemName: playing ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 44)) }
+            Button { seek(15) } label: { Image(systemName: "goforward.15") }
+        }
+        .font(.title2)
+        .buttonStyle(.borderless)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 4)
+        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)) { _ in
+            playing = false
+            player.seek(to: .zero)
+        }
+    }
+
+    private func seek(_ sec: Double) {
+        let t = CMTimeAdd(player.currentTime(), CMTime(seconds: sec, preferredTimescale: 600))
+        player.seek(to: CMTimeMaximum(.zero, t))
+    }
+}
+
 private struct Row: View {
     let r: Recording
     let progress: Double?
@@ -136,13 +166,15 @@ struct DetailView: View {
         if let r = library.item(id) {
             List {
                 Section {
-                    VideoPlayer(player: player)
-                        .frame(height: r.isVideo ? 220 : 60)
-                        .listRowInsets(EdgeInsets())
+                    if r.isVideo {
+                        VideoPlayer(player: player).frame(height: 220).listRowInsets(EdgeInsets())
+                    } else if let player {
+                        AudioControls(player: player)
+                    }
                 }
                 Section {
                     Button("Google ドライブなどに保存（フォルダごと）", systemImage: "folder.badge.plus") { exporting = true }
-                        .disabled(r.meta.status != "done")
+                        .disabled(r.meta.status == "waiting" || r.meta.status == "transcribing")
                     ShareLink(items: r.files) { Label("ほかのアプリへ送る", systemImage: "square.and.arrow.up") }
                     if r.meta.status == "failed" {
                         Button("もう一度文字起こしする", systemImage: "arrow.clockwise") { library.retranscribe(id) }

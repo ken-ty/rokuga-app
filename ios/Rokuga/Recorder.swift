@@ -49,6 +49,10 @@ final class Recorder: NSObject {
         if session.canAddOutput(movie) { session.addOutput(movie) }
         session.commitConfiguration()
         setCamera(front: false)
+        guard videoInput != nil else {
+            error = "カメラが見つかりません。「音声だけ」で録ってください"
+            return false
+        }
         let session = self.session
         queue.async { session.startRunning() }
         return true

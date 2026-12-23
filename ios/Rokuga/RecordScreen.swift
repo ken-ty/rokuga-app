@@ -64,7 +64,7 @@ struct RecordScreen: View {
                 }
                 Button(action: toggle) {
                     ZStack {
-                        Circle().stroke(.white, lineWidth: 5).frame(width: 84, height: 84)
+                        Circle().stroke(mode == .camera ? Color.white : Color.secondary.opacity(0.5), lineWidth: 5).frame(width: 84, height: 84)
                         RoundedRectangle(cornerRadius: recorder.isRecording ? 8 : 34)
                             .fill(.red)
                             .frame(width: recorder.isRecording ? 36 : 68, height: recorder.isRecording ? 36 : 68)
@@ -72,7 +72,7 @@ struct RecordScreen: View {
                     .shadow(radius: 4)
                 }
                 .disabled(!ready || saving)
-                .accessibilityLabel(recorder.isRecording ? "録画を止める" : "録画を始める")
+                .accessibilityLabel("\(mode == .camera ? "録画" : "録音")を\(recorder.isRecording ? "止める" : "始める")")
                 .padding(.bottom, 32)
             }
         }
