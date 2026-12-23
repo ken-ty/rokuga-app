@@ -6,6 +6,8 @@
 録画中のファイル（最終更新が新しい・OBS が開いている）には触らない。
 会議名とモードは録画と同じ名前の .json（{"title": ..., "mode": "screen|camera|audio"}）から読む。アプリが録画中に書く。
 音声だけ（mode が audio）の録画は、黒い映像を捨てて .m4a で置く。
+スマホなどから取り込んだ動画（source が import）も同じ raw に入る（会議録画.app がコピーする）。
+画質は変えずにそのまま保存先へ移す。音声は 1 本として扱い、話者は分けない。
 失敗した録画は raw に残し、同名の .failed に理由を書く（アプリから再試行できる）。
 """
 
@@ -33,6 +35,8 @@ MODEL = "mlx-community/whisper-large-v3-turbo"
 QUIET_SECONDS = 5  # 最終更新からこれだけ経ったファイルだけ扱う（OBS が書き終えたもの）
 NAME_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2}) (\d{2})-(\d{2})-(\d{2})")
 DEFAULT_TITLE = "会議"
+# 扱う動画・音声。会議録画.app（importer.swift の mediaExtensions）と合わせる
+MEDIA = {".mp4", ".mov", ".m4v", ".mkv", ".m4a", ".mp3", ".wav", ".aac", ".caf", ".aiff", ".aif"}
 
 
 def tool(name: str) -> str:
@@ -134,10 +138,10 @@ def is_echo(seg: dict, others: list[dict]) -> bool:
     return False
 
 
-def transcribe(video: Path, work: Path) -> list[tuple[dict, str | None]]:
+def transcribe(video: Path, work: Path, split: bool = True) -> list[tuple[dict, str | None]]:
     """(区間, 話者) の並び。音声が 3 本（相手＋自分 / 相手 / 自分）あれば 2 本目と 3 本目を別々に起こして話者を付ける。
-    1 本しかない録画は話者なしで起こす"""
-    if audio_stream_count(video) < 3:
+    1 本しかない録画と、取り込んだもの（split=False。音声が何本あっても OBS の振り分けとは違う）は話者なしで起こす"""
+    if not split or audio_stream_count(video) < 3:
         return [(s, None) for s in whisper(video)]
     remote_wav = extract_track(video, 1, work / "remote.wav")
     me_wav = extract_track(video, 2, work / "me.wav")
@@ -199,9 +203,14 @@ def handle(video: Path, dest: Path) -> None:
     work = WORK / video.stem
     work.mkdir(parents=True, exist_ok=True)
     txt, srt = work / f"{label} 文字起こし.txt", work / f"{label} 文字起こし.srt"
-    header = (f"{label}\n録画開始 {start:%Y-%m-%d %H:%M}　長さ {hms(length)}　（whisper で文字起こし。固有名詞は誤りがあり得る）\n"
-              "［相手］は Mac から出た音、［自分］はマイクの音。相手側に何人いても［相手］にまとまる")
-    write_transcript(transcribe(video, work), txt, srt, header)
+    imported = meta.get("source") == "import"
+    segs = transcribe(video, work, split=not imported)
+    header = f"{label}\n{'撮影' if imported else '録画'}開始 {start:%Y-%m-%d %H:%M}　長さ {hms(length)}　（whisper で文字起こし。固有名詞は誤りがあり得る）\n"
+    if any(who for _, who in segs):
+        header += "［相手］は Mac から出た音、［自分］はマイクの音。相手側に何人いても［相手］にまとまる"
+    else:
+        header += "音声が 1 本なので、話者（［相手］［自分］）は分けていない"
+    write_transcript(segs, txt, srt, header)
 
     if not dest.exists():
         raise RuntimeError(f"保存先が見えません: {dest}")
@@ -236,7 +245,7 @@ def main() -> int:
         except BlockingIOError:
             log("別の処理が動いているので終わります")
             return 0
-        for video in sorted(RAW.glob("*.mp4")) + sorted(RAW.glob("*.mkv")):
+        for video in sorted(p for p in RAW.iterdir() if p.suffix.lower() in MEDIA):
             failed = video.with_suffix(video.suffix + ".failed")
             if failed.exists() or in_use(video):
                 continue
