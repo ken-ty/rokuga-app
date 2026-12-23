@@ -4,7 +4,8 @@
 
 生の録画はアプリ専用の場所（~/Library/Application Support/MeetingRecorder/raw）に置かれている。
 録画中のファイル（最終更新が新しい・OBS が開いている）には触らない。
-会議名は録画と同じ名前の .json（{"title": ...}）から読む。アプリが録画中に書く。
+会議名とモードは録画と同じ名前の .json（{"title": ..., "mode": "screen|camera|audio"}）から読む。アプリが録画中に書く。
+音声だけ（mode が audio）の録画は、黒い映像を捨てて .m4a で置く。
 失敗した録画は raw に残し、同名の .failed に理由を書く（アプリから再試行できる）。
 """
 
@@ -73,12 +74,11 @@ def started_at(path: Path) -> dt.datetime:
     return dt.datetime.fromtimestamp(path.stat().st_birthtime).astimezone()
 
 
-def title_of(video: Path) -> str:
-    meta = video.with_suffix(".json")
+def meta_of(video: Path) -> dict:
     try:
-        return safe(json.loads(meta.read_text(encoding="utf-8")).get("title") or DEFAULT_TITLE)
+        return json.loads(video.with_suffix(".json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return DEFAULT_TITLE
+        return {}
 
 
 def safe(name: str) -> str:
@@ -171,10 +171,29 @@ def unique_dir(base: Path) -> Path:
     return p
 
 
+def video_is_black(video: Path) -> bool:
+    """映像が最初から最後まで黒いか。キーフレーム（2 秒ごと）だけを見るので、長い録画でも速い。
+    音声だけの録画で映像を捨てる前の確かめ。画面やカメラが映っていたら捨てない"""
+    r = subprocess.run(
+        [tool("ffmpeg"), "-v", "info", "-skip_frame", "nokey", "-i", str(video), "-map", "0:v:0",
+         "-vf", "signalstats,metadata=mode=print:key=lavfi.signalstats.YMAX", "-f", "null", "-"],
+        capture_output=True, text=True, check=True,
+    )
+    peaks = [int(float(v)) for v in re.findall(r"signalstats\.YMAX=([\d.]+)", r.stderr)]
+    return bool(peaks) and max(peaks) <= 40  # 黒は 16（Limited）。少しの揺れは許す
+
+
+def audio_only(video: Path, out: Path) -> Path:
+    """映像を捨てて音声（3 本とも）だけの m4a にする。再エンコードしない"""
+    subprocess.run([tool("ffmpeg"), "-v", "error", "-y", "-i", str(video), "-map", "0:a", "-c", "copy", str(out)], check=True)
+    return out
+
+
 def handle(video: Path, dest: Path) -> None:
     start = started_at(video)
     length = duration_seconds(video)
-    label = f"{start:%Y-%m-%d %H%M} {title_of(video)}"  # 先頭の日時はアプリの名前変更でも残す
+    meta = meta_of(video)
+    label = f"{start:%Y-%m-%d %H%M} {safe(meta.get('title') or DEFAULT_TITLE)}"  # 先頭の日時はアプリの名前変更でも残す
     log(f"処理開始: {video.name} ({hms(length)}) → {label}")
 
     work = WORK / video.stem
@@ -190,7 +209,16 @@ def handle(video: Path, dest: Path) -> None:
     out.mkdir(parents=True)
     shutil.move(str(txt), out / txt.name)
     shutil.move(str(srt), out / srt.name)
-    shutil.move(str(video), out / f"{label}{video.suffix}")
+    drop_video = meta.get("mode") == "audio"
+    if drop_video and not video_is_black(video):
+        log("音声だけの指定でしたが映像が映っているので、動画のまま置きます")
+        drop_video = False
+    if drop_video:
+        m4a = audio_only(video, work / f"{label}.m4a")
+        shutil.move(str(m4a), out / m4a.name)
+        video.unlink()
+    else:
+        shutil.move(str(video), out / f"{label}{video.suffix}")
     video.with_suffix(".json").unlink(missing_ok=True)
     shutil.rmtree(work, ignore_errors=True)
     log(f"保存しました: {out}")

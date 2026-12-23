@@ -1,12 +1,13 @@
 // OBS との接続（obs-websocket v5）と、録る前に確かめる項目。
 // OBS が動いている間だけつなぎ、映像のスクリーンショットと、音源ごとの音量を受け取る。
 import AppKit
+import AVFoundation
 import CoreAudio
 import CryptoKit
 import Foundation
 
 let obsSupport = home.appendingPathComponent("Library/Application Support/obs-studio")
-let screenSource = "画面"
+let sceneName = "会議"  // 録る映像そのもの（どのモードでもこのシーンを映す）
 let remoteSource = "相手の声（Mac の音）"  // setup_obs.py の名前と合わせる
 let micSource = "自分の声（マイク）"
 let heardDB = -42.0  // これより大きい音が一度でも来たら「入っている」とみなす
@@ -14,7 +15,7 @@ let heardDB = -42.0  // これより大きい音が一度でも来たら「入�
 @MainActor
 final class OBSLink: ObservableObject {
     @Published var connected = false
-    @Published var screenshot: NSImage?
+    @Published var screenshot: NSImage?  // 録るものを変えたらアプリが消す
     @Published var levels: [String: Double] = [:]  // 音源名 → いまのピーク (dB)
     @Published var heard: Set<String> = []
     private var task: URLSessionWebSocketTask?
@@ -125,7 +126,7 @@ final class OBSLink: ObservableObject {
     }
 
     func refreshScreenshot() {
-        request("GetSourceScreenshot", ["sourceName": screenSource, "imageFormat": "png", "imageWidth": 664]) { res in
+        request("GetSourceScreenshot", ["sourceName": sceneName, "imageFormat": "png", "imageWidth": 664]) { res in
             guard let s = res?["imageData"] as? String, let comma = s.firstIndex(of: ","),
                   let data = Data(base64Encoded: String(s[s.index(after: comma)...])) else { return }
             self.screenshot = NSImage(data: data)
@@ -139,6 +140,7 @@ final class OBSLink: ObservableObject {
 struct ObsPermissions {
     var screen: Bool?
     var mic: Bool?
+    var camera: Bool?
 
     static func read(since: Date) -> ObsPermissions {
         let dir = obsSupport.appendingPathComponent("logs")
@@ -157,7 +159,8 @@ struct ObsPermissions {
             if text.contains("Permission for \(what) denied") { return false }
             return nil
         }
-        return ObsPermissions(screen: find("screen capture"), mic: find("audio device access"))
+        return ObsPermissions(screen: find("screen capture"), mic: find("audio device access"),
+                              camera: find("video device access"))
     }
 }
 
@@ -210,4 +213,48 @@ func freeGB() -> Double? {
 
 func openPrivacy(_ pane: String) {
     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
+}
+
+// MARK: - 録るものの候補（ディスプレイとカメラ）
+
+/// 何を録るか。setup_obs.py の MR_MODE と合わせる
+enum RecMode: String, CaseIterable, Identifiable {
+    case screen, camera, audio
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .screen: return "画面"
+        case .camera: return "カメラ"
+        case .audio: return "音声だけ"
+        }
+    }
+}
+
+struct Display: Hashable {
+    let uuid: String
+    let name: String
+    let isMain: Bool
+
+    /// いまつながっているディスプレイ。OBS の screen_capture は display_uuid で選ぶ
+    static func all() -> [Display] {
+        NSScreen.screens.compactMap { s in
+            guard let id = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                  let u = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
+                  let str = CFUUIDCreateString(nil, u) as String? else { return nil }
+            return Display(uuid: str, name: s.localizedName, isMain: CGDisplayIsMain(id) != 0)
+        }
+    }
+}
+
+struct Camera: Hashable {
+    let id: String
+    let name: String
+
+    /// 使えるカメラ（内蔵・外付け・iPhone）。一覧を取るだけならカメラの許可は要らない
+    static func all() -> [Camera] {
+        AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
+            mediaType: .video, position: .unspecified
+        ).devices.map { Camera(id: $0.uniqueID, name: $0.localizedName.replacingOccurrences(of: "\u{200E}", with: "")) }
+    }
 }
