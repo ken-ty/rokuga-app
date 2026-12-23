@@ -1,0 +1,2 @@
+// 開発チームは各自の Local.xcconfig に書く（コミットしない）。例: DEVELOPMENT_TEAM = ABCDE12345
+#include? "Local.xcconfig"
