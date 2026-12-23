@@ -100,7 +100,10 @@ final class Recorder: ObservableObject {
     private var lastProcessStart = Date.distantPast
     private var timer: Timer?
     private var bag: AnyCancellable?
-    private var needsReload = false  // 確かめている途中で録るものが変わった
+    private var needsReload = false
+    /// 取り込み中のファイル名（窓に出す）と、順に取り込むための待ち行列（importer.swift）
+    @Published var importing: [String] = []
+    var importQueue: Task<Void, Never>?  // 確かめている途中で録るものが変わった
 
     init() {
         let saved = UserDefaults.standard.string(forKey: "outputDir")
@@ -145,7 +148,7 @@ final class Recorder: ObservableObject {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey]
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: rawDir, includingPropertiesForKeys: keys) else { return nil }
-        for f in files where f.pathExtension == "mp4" && !finished.contains(f) {
+        for f in files where f.pathExtension == "mp4" && !finished.contains(f) && !isImported(f) {
             guard let v = try? f.resourceValues(forKeys: Set(keys)),
                   let m = v.contentModificationDate, Date().timeIntervalSince(m) < 5 else { continue }
             return (f, v.creationDate ?? m)
@@ -155,7 +158,7 @@ final class Recorder: ObservableObject {
 
     private func scanRaw(excluding live: URL?) -> [RawItem] {
         let files = (try? FileManager.default.contentsOfDirectory(at: rawDir, includingPropertiesForKeys: nil)) ?? []
-        return files.filter { $0.pathExtension == "mp4" && $0 != live }
+        return files.filter { mediaExtensions.contains($0.pathExtension.lowercased()) && $0 != live }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
             .map { v in
                 let failed = try? String(contentsOf: v.appendingPathExtension("failed"), encoding: .utf8)
@@ -360,7 +363,7 @@ final class Recorder: ObservableObject {
         let fm = FileManager.default
         let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         // 中のファイルの名前の元（フォルダ名は重複よけに「 (2)」が付くことがあるので、動画のファイル名から取る）
-        let oldLabel = files.first { ["mp4", "m4a"].contains($0.pathExtension) }?.deletingPathExtension().lastPathComponent
+        let oldLabel = files.first { mediaExtensions.contains($0.pathExtension.lowercased()) }?.deletingPathExtension().lastPathComponent
             ?? folder.lastPathComponent
         let ns = oldLabel as NSString
         let prefix = labelPrefix.firstMatch(in: oldLabel, range: NSRange(location: 0, length: ns.length))
@@ -673,6 +676,7 @@ func titlePart(_ folderName: String) -> String {
 
 struct ContentView: View {
     @StateObject var rec = Recorder()
+    @State private var dropTarget = false
 
     var status: (String, String) {
         switch rec.phase {
@@ -710,6 +714,7 @@ struct ContentView: View {
 
             if let e = rec.error {
                 Text(e).font(.callout).foregroundStyle(.red).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if rec.checking {
@@ -730,9 +735,15 @@ struct ContentView: View {
 
                 Divider()
 
-                if !rec.pending.isEmpty {
+                if !rec.pending.isEmpty || !rec.importing.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("処理待ち").font(.headline)
+                        ForEach(Array(rec.importing.enumerated()), id: \.offset) { _, name in
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("取り込み中: \(name)").font(.callout).lineLimit(1).truncationMode(.middle)
+                            }
+                        }
                         ForEach(rec.pending) { item in
                             let name = item.title.isEmpty ? defaultTitle : item.title
                             EditableName(shown: "\(item.video.deletingPathExtension().lastPathComponent)  \(name)",
@@ -755,6 +766,9 @@ struct ContentView: View {
                     HStack {
                         Text("最近の録画").font(.headline)
                         Spacer()
+                        Button("動画を取り込む…") { rec.chooseImport() }
+                            .buttonStyle(.link)
+                            .help("スマホで撮った動画などを文字起こしして保存先に入れます。窓にドラッグしても取り込めます")
                         Button("フォルダを開く") { NSWorkspace.shared.open(rec.outputDir) }
                             .buttonStyle(.link)
                     }
@@ -777,6 +791,18 @@ struct ContentView: View {
         }
         .padding(24)
         .frame(width: 400)
+        .contentShape(Rectangle())  // 何も描いていない余白にも落とせるように
+        .onDrop(of: [.fileURL, .movie, .audio], isTargeted: $dropTarget) { rec.handleDrop($0) }
+        .overlay {
+            if dropTarget {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.accentColor.opacity(0.08)))
+                    .overlay(Text("離すと取り込みます").font(.title3.weight(.semibold)))
+                    .padding(6)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 
