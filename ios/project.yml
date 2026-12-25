@@ -36,3 +36,5 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         ITSAppUsesNonExemptEncryption: false
+        GoogleClientID: $(GOOGLE_CLIENT_ID)
+        GoogleHostedDomain: $(GOOGLE_HOSTED_DOMAIN)

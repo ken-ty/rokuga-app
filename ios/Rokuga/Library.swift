@@ -13,7 +13,32 @@ struct Meta: Codable, Hashable {
     var status = "waiting"
     var duration: Double = 0
     var error: String?
+    /// 古い「Google ドライブなどに保存」で付けた印。上がったかは確かめていないので、もう使わない
     var savedToDrive = false
+    /// Drive の「録画」へ自動で上げた状態
+    var drive: DriveState?
+    /// タグ（docs/recording-folder.md）。古い録画には無いので Optional
+    var tags: [String]?
+    var tagList: [String] { tags ?? [] }
+}
+
+struct DriveState: Codable, Hashable {
+    var folderID: String?
+    /// 上げ終わって大きさも合ったファイル名
+    var done: [String] = []
+    var uploaded = false
+    var error: String?
+    /// ファイル名 → Drive のファイル ID（情報.json を書き換えるときに使う）
+    var ids: [String: String]?
+}
+
+/// 「録画を始める」の上に並べるボタン。Drive の「録画/タグ.json」と同じ形
+struct Preset: Codable, Hashable, Identifiable {
+    var button: String
+    var title: String
+    var tags: [String]
+    var id: String { button }
+    enum CodingKeys: String, CodingKey { case button = "ボタン", title = "名前", tags = "タグ" }
 }
 
 struct Recording: Identifiable, Hashable {
@@ -24,14 +49,16 @@ struct Recording: Identifiable, Hashable {
     var label: String { folder.lastPathComponent }
     var transcript: URL { folder.appending(path: "\(label) 文字起こし.txt") }
     var subtitles: URL { folder.appending(path: "\(label) 文字起こし.srt") }
+    var info: URL { folder.appending(path: infoName) }
     var isVideo: Bool { media.map { !audioExtensions.contains($0.pathExtension.lowercased()) } ?? false }
     /// ほかのアプリへ送るファイル（あるものだけ）
-    var files: [URL] { ([media, transcript, subtitles] as [URL?]).compactMap { $0 }.filter { FileManager.default.fileExists(atPath: $0.path) } }
+    var files: [URL] { ([media, transcript, subtitles, info] as [URL?]).compactMap { $0 }.filter { FileManager.default.fileExists(atPath: $0.path) } }
 }
 
 let audioExtensions: Set<String> = ["m4a", "mp3", "wav", "aac", "caf", "aiff", "aif"]
 let mediaExtensions: Set<String> = audioExtensions.union(["mov", "mp4", "m4v"])
 private let metaName = ".rokuga.json"
+let infoName = "情報.json"
 
 /// 録ったもの・取り込んだものの一覧。Documents の下に「日時 名前」のフォルダで置く（Mac 版と同じ形）。
 /// 「ファイル」アプリの「この iPhone 内 › 録画」からも見える
@@ -48,10 +75,17 @@ final class Library {
     private var queue: [UUID] = []
     private var running = false
 
+    let auth = GoogleAuth()
+    /// Drive へ上げているものの進み具合（0〜1）
+    var uploadProgress: [UUID: Double] = [:]
+    private var uploadQueue: [UUID] = []
+    private var uploading = false
+
     init() {
         reload()
         // 途中で終わったものは最初からやり直す
         for r in items where r.meta.status == "waiting" || r.meta.status == "transcribing" { enqueue(r.id) }
+        uploadPending()
     }
 
     func reload() {
@@ -71,6 +105,22 @@ final class Library {
 
     private func save(_ meta: Meta, in dir: URL) {
         try? JSONEncoder.iso.encode(meta).write(to: dir.appending(path: metaName), options: .atomic)
+        writeInfo(meta, in: dir)
+    }
+
+    /// Mac 版と共通の 情報.json（docs/recording-folder.md）。人が足したキーは残す
+    private func writeInfo(_ meta: Meta, in dir: URL) {
+        let url = dir.appending(path: infoName)
+        var obj = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [String: Any] ?? [:]
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        obj["名前"] = meta.title
+        obj["録り始め"] = Date.ISO8601FormatStyle(timeZone: .current).format(meta.date)
+        obj["タグ"] = meta.tagList
+        obj["録った端末"] = meta.source == "import" ? "取り込み" : "iPhone"
+        obj["パート"] = files.filter { mediaExtensions.contains($0.pathExtension.lowercased()) }.map(\.lastPathComponent).sorted()
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+              data != (try? Data(contentsOf: url)) else { return }
+        try? data.write(to: url, options: .atomic)
     }
 
     private func update(_ id: UUID, _ change: (inout Meta) -> Void) {
@@ -81,13 +131,14 @@ final class Library {
     }
 
     /// 録った・取り込んだファイルを新しいフォルダに移して、文字起こしの列に並べる
-    func add(media tmp: URL, title: String, date: Date, source: String) throws {
+    func add(media tmp: URL, title: String, tags: [String] = [], date: Date, source: String) throws {
         let name = title.trimmingCharacters(in: .whitespaces)
         let label = "\(date.formatted(.label)) \(safe(name.isEmpty ? "会議" : name))"
         let folder = unique(Self.root.appending(path: label))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try FileManager.default.moveItem(at: tmp, to: folder.appending(path: "\(folder.lastPathComponent).\(tmp.pathExtension.lowercased())"))
-        let meta = Meta(title: name.isEmpty ? "会議" : name, date: date, source: source)
+        var meta = Meta(title: name.isEmpty ? "会議" : name, date: date, source: source)
+        meta.tags = tags
         save(meta, in: folder)
         reload()
         enqueue(meta.id)
@@ -128,7 +179,44 @@ final class Library {
         reload()
     }
 
-    func markSaved(_ id: UUID) { update(id) { $0.savedToDrive = true } }
+    /// タグを付け直す。上がった後なら 情報.json だけ上げ直す
+    func setTags(_ id: UUID, _ tags: [String]) {
+        update(id) {
+            $0.tags = tags
+            if var d = $0.drive {
+                d.done.removeAll { $0 == infoName }
+                d.uploaded = false
+                $0.drive = d
+            }
+        }
+        if item(id)?.meta.status == "done" { enqueueUpload(id) }
+    }
+
+    /// 一覧に出ているタグ全部（絞り込み用）
+    var allTags: [String] { Array(Set(items.flatMap(\.meta.tagList) + presets.flatMap(\.tags))).sorted() }
+
+    // MARK: よく使うボタン（Drive の 録画/タグ.json と同じものを手元にも置く）
+
+    private static let presetsURL = root.appending(path: ".タグ.json")
+    var presets: [Preset] = (try? JSONDecoder().decode([Preset].self, from: Data(contentsOf: presetsURL))) ?? []
+
+    func savePresets(_ list: [Preset]) {
+        presets = list
+        if let data = try? JSONEncoder.presets.encode(list) { try? data.write(to: Self.presetsURL, options: .atomic) }
+        guard auth.signedIn, let data = try? JSONEncoder.presets.encode(list) else { return }
+        Task {
+            do { try await DriveUploader(auth: auth).writePresets(data) }
+            catch { message = "よく使うボタンを Drive に保存できませんでした: \(error.localizedDescription)" }
+        }
+    }
+
+    /// Drive の方を正として読み直す（Mac 版で足したボタンも出る）
+    func pullPresets() async {
+        guard auth.signedIn, let data = try? await DriveUploader(auth: auth).readPresets(),
+              let list = try? JSONDecoder().decode([Preset].self, from: data) else { return }
+        presets = list
+        try? data.write(to: Self.presetsURL, options: .atomic)
+    }
 
     func retranscribe(_ id: UUID) {
         update(id) { $0.status = "waiting"; $0.error = nil }
@@ -158,6 +246,7 @@ final class Library {
                 // 文字起こしの途中で名前は変えられないので、フォルダは同じ
                 write(result.segments, for: r, duration: result.duration)
                 update(id) { $0.status = "done"; $0.duration = result.duration; $0.error = nil }
+                enqueueUpload(id)
             } catch {
                 update(id) { $0.status = "failed"; $0.error = error.localizedDescription }
             }
@@ -165,6 +254,61 @@ final class Library {
         }
         running = false
         updateIdleTimer()
+    }
+
+    // MARK: Drive へ上げる（1 本ずつ順に）
+
+    /// 文字起こしが済んでいて、まだ上がっていないものを全部並べる。起動時・ログイン時・前に戻ったときに呼ぶ
+    func uploadPending() {
+        guard auth.signedIn else { return }
+        for r in items.reversed() where r.meta.status == "done" && r.meta.drive?.uploaded != true { enqueueUpload(r.id) }
+    }
+
+    func enqueueUpload(_ id: UUID) {
+        guard auth.signedIn else { return }
+        if !uploadQueue.contains(id) { uploadQueue.append(id) }
+        Task { await runUploads() }
+    }
+
+    private func runUploads() async {
+        guard !uploading else { return }
+        uploading = true
+        // 画面を閉じても、iOS が許す間は続ける
+        let bg = UIApplication.shared.beginBackgroundTask(withName: "drive-upload")
+        defer { UIApplication.shared.endBackgroundTask(bg) }
+        let uploader = DriveUploader(auth: auth)
+        while !uploadQueue.isEmpty {
+            let id = uploadQueue.removeFirst()
+            guard let r = item(id), r.meta.status == "done", r.meta.drive?.uploaded != true else { continue }
+            uploadProgress[id] = 0
+            do {
+                try await uploader.upload(r, folderID: r.meta.drive?.folderID, done: r.meta.drive?.done ?? [], ids: r.meta.drive?.ids ?? [:]) { folder, file, fileID in
+                    self.update(id) {
+                        var d = $0.drive ?? DriveState()
+                        d.folderID = folder
+                        if !d.done.contains(file) { d.done.append(file) }
+                        d.ids = (d.ids ?? [:]).merging([file: fileID]) { $1 }
+                        $0.drive = d
+                    }
+                } progress: { p in
+                    self.uploadProgress[id] = p
+                }
+                update(id) {
+                    var d = $0.drive ?? DriveState()
+                    d.uploaded = true
+                    d.error = nil
+                    $0.drive = d
+                }
+            } catch {
+                update(id) {
+                    var d = $0.drive ?? DriveState()
+                    d.error = error.localizedDescription
+                    $0.drive = d
+                }
+            }
+            uploadProgress[id] = nil
+        }
+        uploading = false
     }
 
     private func updateIdleTimer() {
@@ -238,6 +382,14 @@ extension JSONEncoder {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return e
+    }()
+}
+
+extension JSONEncoder {
+    static let presets: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
         return e
     }()
 }

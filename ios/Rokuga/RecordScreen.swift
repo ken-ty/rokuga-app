@@ -4,16 +4,19 @@ import SwiftUI
 /// 録っている間の画面。カメラはプレビュー、音声だけは経過時間と音の大きさ
 struct RecordScreen: View {
     let mode: RecMode
-    let title: String
+    @Binding var title: String
+    @Binding var tags: [String]
+    @State private var editing = false
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
     @State private var recorder: Recorder
     @State private var ready = false
     @State private var saving = false
 
-    init(mode: RecMode, title: String) {
+    init(mode: RecMode, title: Binding<String>, tags: Binding<[String]>) {
         self.mode = mode
-        self.title = title
+        _title = title
+        _tags = tags
         _recorder = State(initialValue: Recorder(mode: mode))
     }
 
@@ -57,6 +60,16 @@ struct RecordScreen: View {
                     }
                 }
                 .padding()
+                // 録りながらでも名前とタグを変えられる（止めたときの値で保存する）
+                Button { editing = true } label: {
+                    VStack(spacing: 2) {
+                        Text(title.isEmpty ? "名前・タグを付ける" : title).font(.headline)
+                        if !tags.isEmpty { Text(tags.map { "#\($0)" }.joined(separator: " ")).font(.caption) }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .foregroundStyle(.primary)
                 Spacer()
                 if let e = recorder.error {
                     Text(e).font(.callout).foregroundStyle(.white).padding(10)
@@ -77,6 +90,18 @@ struct RecordScreen: View {
             }
         }
         .interactiveDismissDisabled(recorder.isRecording)
+        .sheet(isPresented: $editing) {
+            NavigationStack {
+                Form {
+                    TextField("名前（空なら「会議」）", text: $title)
+                    TagEditor(tags: $tags, suggestions: library.allTags)
+                }
+                .navigationTitle("名前とタグ")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("閉じる") { editing = false } }
+            }
+            .presentationDetents([.medium])
+        }
         .task {
             ready = await recorder.prepare()
             recorder.interrupted = { url in keep(url) }
@@ -100,7 +125,7 @@ struct RecordScreen: View {
 
     private func keep(_ url: URL) {
         do {
-            try library.add(media: url, title: title, date: recorder.startedAt ?? Date(), source: mode == .camera ? "camera" : "audio")
+            try library.add(media: url, title: title, tags: tags, date: recorder.startedAt ?? Date(), source: mode == .camera ? "camera" : "audio")
         } catch {
             library.message = "保存できませんでした: \(error.localizedDescription)"
         }

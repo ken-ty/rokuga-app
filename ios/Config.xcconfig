@@ -1,2 +1,6 @@
 // 開発チームは各自の Local.xcconfig に書く（コミットしない）。例: DEVELOPMENT_TEAM = ABCDE12345
+// Google のクライアント ID とログインを絞るドメインも Local.xcconfig に書く（docs/ios-drive-setup.md）。
+// 無ければ、ログインのボタンは「準備がまだです」と出す
+GOOGLE_CLIENT_ID =
+GOOGLE_HOSTED_DOMAIN =
 #include? "Local.xcconfig"
