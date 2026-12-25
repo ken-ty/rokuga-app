@@ -50,7 +50,7 @@ func readTitle(_ video: URL) -> String {
 }
 
 /// 録画の横の .json（{"title": ..., "mode": ...}）に書き足す。process.py が読む
-func writeMeta(_ video: URL, _ values: [String: String]) {
+func writeMeta(_ video: URL, _ values: [String: Any]) {
     let meta = video.deletingPathExtension().appendingPathExtension("json")
     var obj = (try? Data(contentsOf: meta)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
     obj.merge(values) { _, new in new }
@@ -68,6 +68,15 @@ final class Recorder: ObservableObject {
     @Published var error: String?
     /// 次に録る（録画中なら今の）会議の名前。空なら「会議」
     @Published var title = "" { didSet { if let v = liveVideo { writeMeta(v, ["title": title]) } } }
+    /// 次に録る（録画中なら今の）会議のタグ。process.py が 情報.json に書く（docs/recording-folder.md）
+    @Published var tags: [String] = [] { didSet { if let v = liveVideo { writeMeta(v, ["tags": tags]) } } }
+    /// 保存先の タグ.json（iPhone 版と共有する、よく使うボタン）
+    @Published var presets: [Preset] = []
+    /// まとめるために選んだ録画（最近の録画のチェック）
+    @Published var selecting = false
+    @Published var selected: Set<URL> = []
+    @Published var merging = false
+    @Published var dropParts = false
     /// 何を録るか。アプリを開くたびに「画面」から始める
     @Published var mode: RecMode = .screen { didSet { if mode != oldValue { optionsChanged() } } }
     /// 録るディスプレイ・カメラ。つながっていなければメインのディスプレイ・最初のカメラを使う
@@ -173,6 +182,7 @@ final class Recorder: ObservableObject {
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
             .prefix(8).map { $0 }
+        if Int(now.timeIntervalSince1970) % 5 == 0 { loadPresets() }
 
         let running = obsRunning
         if running { obs.connect() } else if obs.connected { obs.disconnect() }
@@ -182,11 +192,12 @@ final class Recorder: ObservableObject {
         if let (video, _) = live, liveVideo != video {
             // 録画が始まった。会議名を録画の横に書いておく（process.py が読む）
             liveVideo = video
-            writeMeta(video, ["title": title, "mode": mode.rawValue])
+            writeMeta(video, ["title": title, "mode": mode.rawValue, "tags": tags])
         } else if live == nil, let done = liveVideo {
             finished.insert(done)
             liveVideo = nil
             title = ""  // 次の会議に備えて空にする
+            tags = []
         }
         let items = scanRaw(excluding: live?.0)
         if items != pending { pending = items }
@@ -387,10 +398,104 @@ final class Recorder: ObservableObject {
                 n += 1
             }
             try fm.moveItem(at: folder, to: dest)
+            var info = readInfo(dest)
+            if !info.isEmpty {
+                info["名前"] = sanitize(newTitle)
+                info["パート"] = parts(dest)
+                writeInfo(dest, info)
+            }
         } catch {
             self.error = "名前を変えられませんでした: \(error.localizedDescription)"
         }
         refresh()
+    }
+
+    // MARK: タグ（docs/recording-folder.md）
+
+    var presetsURL: URL { outputDir.appendingPathComponent("タグ.json") }
+
+    func loadPresets() {
+        let list = (try? Data(contentsOf: presetsURL)).flatMap { try? JSONDecoder().decode([Preset].self, from: $0) } ?? []
+        if list != presets { presets = list }
+    }
+
+    func savePresets(_ list: [Preset]) {
+        presets = list
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+        if let data = try? e.encode(list) { try? data.write(to: presetsURL, options: .atomic) }
+    }
+
+    func tags(of folder: URL) -> [String] {
+        readInfo(folder)["タグ"] as? [String] ?? []
+    }
+
+    func setTags(_ folder: URL, _ tags: [String]) {
+        var info = readInfo(folder)
+        if info.isEmpty {
+            // 決まりより前の録画。分かることだけ書く
+            info["名前"] = titlePart(folder.lastPathComponent)
+            info["録った端末"] = "Mac"
+        }
+        info["タグ"] = tags
+        info["パート"] = parts(folder)
+        writeInfo(folder, info)
+        objectWillChange.send()
+    }
+
+    func readInfo(_ folder: URL) -> [String: Any] {
+        (try? Data(contentsOf: folder.appendingPathComponent("情報.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+
+    func writeInfo(_ folder: URL, _ info: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else { return }
+        try? data.write(to: folder.appendingPathComponent("情報.json"), options: .atomic)
+    }
+
+    func parts(_ folder: URL) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+            .filter { mediaExtensions.contains($0.pathExtension.lowercased()) }.map(\.lastPathComponent).sorted()
+    }
+
+    /// 選んだ録画を 1 つのフォルダにまとめる（engine/merge.py、docs/recording-folder.md）
+    func mergeSelected() {
+        guard selected.count >= 2, !merging, let uv = uvPath() else { return }
+        merging = true
+        var env = environment()
+        env["UV_PROJECT_ENVIRONMENT"] = appHome.appendingPathComponent("venv").path
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: uv)
+        p.arguments = ["run", "--frozen", "--quiet", "--project", engineDir.path,
+                       "python", engineDir.appendingPathComponent("merge.py").path]
+            + selected.map(\.path) + (dropParts ? [] : ["--keep-parts"])
+        p.environment = env
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.terminationHandler = { proc in
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            Task { @MainActor in
+                self.merging = false
+                if proc.terminationStatus == 0,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    for path in obj["trash"] as? [String] ?? [] {
+                        try? FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+                    }
+                    self.selected = []
+                    self.selecting = false
+                } else {
+                    self.error = msg.isEmpty ? "まとめられませんでした" : msg.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                self.refresh()
+            }
+        }
+        do { try p.run() } catch {
+            merging = false
+            self.error = "まとめる処理を起動できません: \(error.localizedDescription)"
+        }
     }
 
     func chooseOutputDir() {
@@ -703,10 +808,23 @@ struct ContentView: View {
             }
             .padding(.top, 8)
 
+            if !rec.presets.isEmpty && rec.phase == .idle {
+                PresetRow(rec: rec)
+            }
+
             TextField(rec.isRecording ? "この会議の名前" : "次の会議の名前（空なら「会議」）", text: $rec.title)
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.center)
                 .frame(width: 280)
+            TagField(tags: $rec.tags)
+                .frame(width: 280)
+            if rec.phase == .idle && (!rec.title.isEmpty || !rec.tags.isEmpty) {
+                Button("この名前とタグを「よく使う」に足す") {
+                    let name = rec.title.isEmpty ? defaultTitle : rec.title
+                    rec.savePresets(rec.presets.filter { $0.button != name } + [Preset(button: name, title: name, tags: rec.tags)])
+                }
+                .buttonStyle(.link).font(.caption)
+            }
 
             ModePicker(rec: rec)
 
@@ -766,6 +884,9 @@ struct ContentView: View {
                     HStack {
                         Text("最近の録画").font(.headline)
                         Spacer()
+                        Button(rec.selecting ? "やめる" : "まとめる…") { rec.selecting.toggle(); rec.selected = [] }
+                            .buttonStyle(.link)
+                            .help("分けて録った会議を 1 つのフォルダにまとめ、動画と文字起こしをつなぎます")
                         Button("動画を取り込む…") { rec.chooseImport() }
                             .buttonStyle(.link)
                             .help("スマホで撮った動画などを文字起こしして保存先に入れます。窓にドラッグしても取り込めます")
@@ -775,9 +896,31 @@ struct ContentView: View {
                     if rec.recent.isEmpty {
                         Text("まだありません").foregroundStyle(.secondary).font(.callout)
                     }
+                    if rec.selecting {
+                        Text("まとめる録画を 2 つ以上選んでください（同じ会議のパート）").font(.caption).foregroundStyle(.secondary)
+                    }
                     ForEach(rec.recent, id: \.self) { url in
+                        if rec.selecting {
+                            Toggle(url.lastPathComponent, isOn: Binding(
+                                get: { rec.selected.contains(url) },
+                                set: { if $0 { rec.selected.insert(url) } else { rec.selected.remove(url) } }))
+                            .toggleStyle(.checkbox).font(.callout).lineLimit(1)
+                        } else {
                         EditableName(shown: url.lastPathComponent, initial: titlePart(url.lastPathComponent),
                                      open: { NSWorkspace.shared.open(url) }) { rec.rename(url, to: $0) }
+                        TagField(tags: Binding(get: { rec.tags(of: url) }, set: { rec.setTags(url, $0) }), compact: true)
+                            .padding(.leading, 22)
+                        }
+                    }
+                    if rec.selecting {
+                        Toggle("つないだら、元のパートの動画をゴミ箱に入れる", isOn: $rec.dropParts)
+                            .toggleStyle(.checkbox).font(.caption)
+                        HStack {
+                            if rec.merging { ProgressView().controlSize(.small); Text("まとめています…").font(.caption) }
+                            Spacer()
+                            Button("選んだ \(rec.selected.count) 本をまとめる") { rec.mergeSelected() }
+                                .disabled(rec.selected.count < 2 || rec.merging)
+                        }
                     }
                     HStack(spacing: 6) {
                         Text("保存先: \(rec.outputDir.path.replacingOccurrences(of: home.path, with: "~"))")
@@ -826,5 +969,75 @@ struct MeetingRecorderApp: App {
     var body: some Scene {
         Window("会議録画", id: "main") { ContentView() }
             .windowResizability(.contentSize)
+    }
+}
+
+/// 「録画を始める」の上に並べるボタン。保存先の タグ.json と同じ形（iPhone 版と共有）
+struct Preset: Codable, Hashable {
+    var button: String
+    var title: String
+    var tags: [String]
+    enum CodingKeys: String, CodingKey { case button = "ボタン", title = "名前", tags = "タグ" }
+}
+
+struct PresetRow: View {
+    @ObservedObject var rec: Recorder
+    var body: some View {
+        VStack(spacing: 4) {
+            Text("よく使う（押すとすぐ録り始める）").font(.caption).foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(rec.presets, id: \.button) { p in
+                        Button {
+                            rec.title = p.title
+                            rec.tags = p.tags
+                            rec.toggle()
+                        } label: { Label(p.button, systemImage: "record.circle") }
+                        .contextMenu {
+                            Button("消す", role: .destructive) { rec.savePresets(rec.presets.filter { $0.button != p.button }) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// タグを「, 」区切りで打つ欄。押すと編集、Enter で決まる
+struct TagField: View {
+    @Binding var tags: [String]
+    var compact = false
+    @State private var text = ""
+    @State private var editing = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if editing {
+                TextField("タグ（, で区切る）", text: $text)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(commit)
+                    .onExitCommand { editing = false }
+                Button("決定", action: commit).controlSize(.small)
+            } else {
+                Button {
+                    text = tags.joined(separator: ", ")
+                    editing = true
+                } label: {
+                    Text(tags.isEmpty ? (compact ? "＋タグ" : "タグを付ける") : tags.map { "#\($0)" }.joined(separator: " "))
+                        .font(compact ? .caption : .callout)
+                        .foregroundStyle(tags.isEmpty ? Color.secondary : Color.accentColor)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: compact ? .leading : .center)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func commit() {
+        editing = false
+        var seen = Set<String>()
+        tags = text.split(whereSeparator: { $0 == "," || $0 == "、" }).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 }

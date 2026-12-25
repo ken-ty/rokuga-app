@@ -68,6 +68,26 @@ iPhone の `.mov`（HEVC）、Android の `.mp4`（H.264・HEVC）、音声フ�
 どのモードでも［相手］は Mac から出た音、［自分］はマイクの音なので、対面の会議ではその場の声はすべて［自分］になる。
 Web カメラで録るときは、最初の 1 回だけ OBS にカメラの許可を求める窓が出る。
 
+## iPhone 版（試作）
+
+Mac を使わずに、iPhone だけで録って文字起こしするアプリ。`ios/` にある。対面の会議や授業を録るためのもので、
+Meet などのオンライン会議は今までどおり Mac 版で録る。
+
+- カメラ（映像＋音声）か音声だけで録る。音声だけなら画面を消しても録り続ける
+- 写真アプリ・「ファイル」アプリ（AirDrop や Google ドライブで届いたものも）から取り込める
+- 止めると iPhone の中で日本語を文字起こしする（iOS 26 の SpeechAnalyzer。音声は外に出ない）。話者は分けない
+- 「日時 名前」のフォルダに動画と文字起こしを置く（Mac 版と同じ形）。Google にログインしておくと、文字起こしが済みしだい Drive の「録画」へ自動で上げる（Mac 版と同じ場所。docs/ios-drive-sync.md）。
+  「ファイル」アプリの「この iPhone 内 › 録画」からも見える
+
+入れ方（iOS 26 以降、Xcode と XcodeGen が要る）:
+
+```bash
+cd ios
+echo "DEVELOPMENT_TEAM = <あなたのチーム ID>" > Local.xcconfig
+xcodegen generate
+open Rokuga.xcodeproj   # iPhone を選んで実行
+```
+
 ## しくみ
 
 ```
