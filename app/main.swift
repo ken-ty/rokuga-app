@@ -5,6 +5,7 @@
 // （設定で選ぶ。既定は ~/Movies/会議録画）へ「日付 時刻 会議名」のフォルダとして移る。
 // アプリを閉じても録画は続く。開き直すと録画中・処理待ちの表示に戻り、残った録画の処理も続きから始める。
 import AppKit
+import AVKit
 import Combine
 import SwiftUI
 
@@ -77,6 +78,10 @@ final class Recorder: ObservableObject {
     @Published var selected: Set<URL> = []
     @Published var merging = false
     @Published var dropParts = false
+    /// 頭と終わりを切る録画（開いているシート）・切っている最中・切る前に戻せるもの
+    @Published var trimFolder: URL?
+    @Published var trimmingNow = false
+    @Published var lastTrim: (media: URL, backup: URL)?
     /// 何を録るか。アプリを開くたびに「画面」から始める
     @Published var mode: RecMode = .screen { didSet { if mode != oldValue { optionsChanged() } } }
     /// 録るディスプレイ・カメラ。つながっていなければメインのディスプレイ・最初のカメラを使う
@@ -458,6 +463,72 @@ final class Recorder: ObservableObject {
             .filter { mediaExtensions.contains($0.pathExtension.lowercased()) }.map(\.lastPathComponent).sorted()
     }
 
+    /// 録画のフォルダをゴミ箱へ入れる。保存先が Google ドライブなら、Drive の上でもゴミ箱に入る（30 日は戻せる）
+    func trashFolder(_ folder: URL) {
+        do { try FileManager.default.trashItem(at: folder, resultingItemURL: nil) }
+        catch { self.error = "ゴミ箱に入れられませんでした: \(error.localizedDescription)" }
+        if lastTrim?.media.deletingLastPathComponent() == folder { lastTrim = nil }
+        refresh()
+    }
+
+    /// 動画か音声の 1 本を start〜end 秒だけ残す（engine/trim.py）
+    func trim(_ media: URL, from start: Double, to end: Double) {
+        guard !trimmingNow else { return }
+        trimmingNow = true
+        let backup = FileManager.default.temporaryDirectory.appendingPathComponent("rokuga-trim-\(UUID().uuidString)")
+        runEngine("trim.py", [media.path, String(start), String(end), backup.path]) { ok, _, msg in
+            self.trimmingNow = false
+            if ok {
+                if let old = self.lastTrim { try? FileManager.default.removeItem(at: old.backup) }
+                self.lastTrim = (media, backup)
+                self.trimFolder = nil
+            } else {
+                self.error = msg.isEmpty ? "切れませんでした" : msg
+            }
+            self.refresh()
+        }
+    }
+
+    /// 切る前に戻す（いちばん最後に切ったものだけ）
+    func undoTrim() {
+        guard let t = lastTrim else { return }
+        let folder = t.media.deletingLastPathComponent()
+        for f in (try? FileManager.default.contentsOfDirectory(at: t.backup, includingPropertiesForKeys: nil)) ?? [] {
+            _ = try? FileManager.default.replaceItemAt(folder.appendingPathComponent(f.lastPathComponent), withItemAt: f)
+        }
+        try? FileManager.default.removeItem(at: t.backup)
+        lastTrim = nil
+        refresh()
+    }
+
+    func mediaFiles(_ folder: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+            .filter { mediaExtensions.contains($0.pathExtension.lowercased()) && !$0.lastPathComponent.hasPrefix(".") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private func runEngine(_ script: String, _ args: [String], done: @escaping @MainActor (Bool, Data, String) -> Void) {
+        guard let uv = uvPath() else { done(false, Data(), "uv が見つかりません"); return }
+        var env = environment()
+        env["UV_PROJECT_ENVIRONMENT"] = appHome.appendingPathComponent("venv").path
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: uv)
+        p.arguments = ["run", "--frozen", "--quiet", "--project", engineDir.path,
+                       "python", engineDir.appendingPathComponent(script).path] + args
+        p.environment = env
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.terminationHandler = { proc in
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { @MainActor in done(proc.terminationStatus == 0, data, msg) }
+        }
+        do { try p.run() } catch { done(false, Data(), "起動できません: \(error.localizedDescription)") }
+    }
+
     /// 選んだ録画を 1 つのフォルダにまとめる（engine/merge.py、docs/recording-folder.md）
     func mergeSelected() {
         guard selected.count >= 2, !merging, let uv = uvPath() else { return }
@@ -782,6 +853,7 @@ func titlePart(_ folderName: String) -> String {
 struct ContentView: View {
     @StateObject var rec = Recorder()
     @State private var dropTarget = false
+    @State private var trashing: URL?
 
     var status: (String, String) {
         switch rec.phase {
@@ -908,8 +980,17 @@ struct ContentView: View {
                         } else {
                         EditableName(shown: url.lastPathComponent, initial: titlePart(url.lastPathComponent),
                                      open: { NSWorkspace.shared.open(url) }) { rec.rename(url, to: $0) }
-                        TagField(tags: Binding(get: { rec.tags(of: url) }, set: { rec.setTags(url, $0) }), compact: true)
-                            .padding(.leading, 22)
+                        HStack(spacing: 8) {
+                            TagField(tags: Binding(get: { rec.tags(of: url) }, set: { rec.setTags(url, $0) }), compact: true)
+                            Button { rec.trimFolder = url } label: { Image(systemName: "scissors") }
+                                .buttonStyle(.borderless).help("頭と終わりを切る")
+                            Button { trashing = url } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless).help("ゴミ箱に入れる")
+                        }
+                        .padding(.leading, 22)
+                        if let t = rec.lastTrim, t.media.deletingLastPathComponent() == url {
+                            Button("切る前に戻す") { rec.undoTrim() }.buttonStyle(.link).font(.caption).padding(.leading, 22)
+                        }
                         }
                     }
                     if rec.selecting {
@@ -936,6 +1017,15 @@ struct ContentView: View {
         .frame(width: 400)
         .contentShape(Rectangle())  // 何も描いていない余白にも落とせるように
         .onDrop(of: [.fileURL, .movie, .audio], isTargeted: $dropTarget) { rec.handleDrop($0) }
+        .confirmationDialog("「\(trashing?.lastPathComponent ?? "")」をゴミ箱に入れますか？",
+                            isPresented: Binding(get: { trashing != nil }, set: { if !$0 { trashing = nil } })) {
+            Button("ゴミ箱に入れる", role: .destructive) { if let t = trashing { rec.trashFolder(t) }; trashing = nil }
+        } message: {
+            Text("フォルダごとゴミ箱に入ります。保存先が Google ドライブなら Drive でもゴミ箱に入り、30 日は戻せます。")
+        }
+        .sheet(isPresented: Binding(get: { rec.trimFolder != nil }, set: { if !$0 { rec.trimFolder = nil } })) {
+            if let f = rec.trimFolder { TrimSheet(rec: rec, folder: f) }
+        }
         .overlay {
             if dropTarget {
                 RoundedRectangle(cornerRadius: 12)
@@ -1040,4 +1130,77 @@ struct TagField: View {
         tags = text.split(whereSeparator: { $0 == "," || $0 == "、" }).map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
+}
+
+/// 再生しながら「ここから」「ここまで」を決めて切る（Mac 版）
+struct TrimSheet: View {
+    @ObservedObject var rec: Recorder
+    let folder: URL
+    @State private var media: URL?
+    @State private var player = AVPlayer()
+    @State private var length: Double = 0
+    @State private var start: Double = 0
+    @State private var end: Double = 0
+
+    var body: some View {
+        let files = rec.mediaFiles(folder)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("頭と終わりを切る").font(.headline)
+            Text(folder.lastPathComponent).font(.caption).foregroundStyle(.secondary)
+            if files.count > 1 {
+                Picker("切るもの", selection: $media) {
+                    ForEach(files, id: \.self) { Text($0.lastPathComponent).tag(Optional($0)) }
+                }
+                Text("パートが何本かあるフォルダです。文字起こしはつないだ時間なので、つないだ動画を切ったときだけ詰めます。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            VideoPlayer(player: player).frame(height: 260)
+            row("ここから", start) { start = min(now, end - 1) }
+            row("ここまで", end) { end = max(now, start + 1) }
+            Text("残すのは \(hms(start)) から \(hms(end)) まで（\(hms(max(0, end - start)))）。変換せずに切るので、切れ目が 1〜2 秒ずれることがあります。元は「切る前に戻す」まで取っておきます。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if rec.trimmingNow { ProgressView().controlSize(.small); Text("切っています…").font(.caption) }
+                Spacer()
+                Button("やめる") { rec.trimFolder = nil }.keyboardShortcut(.cancelAction)
+                Button("切る") { player.pause(); if let m = media { rec.trim(m, from: start, to: end) } }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(media == nil || rec.trimmingNow || end - start < 1 || (start < 0.5 && end > length - 0.5))
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+        .onAppear { media = files.first }
+        .onChange(of: media) { load() }
+        .onDisappear { player.pause() }
+    }
+
+    private var now: Double { player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0 }
+
+    private func load() {
+        guard let m = media else { return }
+        player.replaceCurrentItem(with: AVPlayerItem(url: m))
+        Task {
+            length = (try? await AVURLAsset(url: m).load(.duration).seconds) ?? 0
+            start = 0
+            end = length
+        }
+    }
+
+    private func row(_ name: String, _ value: Double, set: @escaping () -> Void) -> some View {
+        HStack {
+            Text(name).frame(width: 60, alignment: .leading)
+            Text(hms(value)).monospacedDigit().foregroundStyle(.secondary)
+            Spacer()
+            Button("いまの位置にする", action: set)
+            Button { player.seek(to: CMTime(seconds: value, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) } label: {
+                Image(systemName: "play.circle")
+            }.buttonStyle(.borderless).help("この位置へ移る")
+        }
+    }
+}
+
+func hms(_ sec: Double) -> String {
+    let s = Int(sec.isFinite ? sec.rounded() : 0)
+    return String(format: "%02d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
 }

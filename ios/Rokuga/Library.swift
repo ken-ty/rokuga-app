@@ -172,11 +172,138 @@ final class Library {
         reload()
     }
 
+    /// iPhone の中から消し、Drive に上がっていればそのフォルダも Drive のゴミ箱へ入れる
     func delete(_ id: UUID) {
         guard let r = item(id) else { return }
         try? FileManager.default.removeItem(at: r.folder)
         queue.removeAll { $0 == id }
+        uploadQueue.removeAll { $0 == id }
+        if undo?.id == id { undo = nil }
         reload()
+        guard let folder = r.meta.drive?.folderID, auth.signedIn else { return }
+        Task {
+            do { try await DriveUploader(auth: auth).trash(folder) }
+            catch { message = "Drive の「\(r.label)」はゴミ箱に入れられませんでした。Drive で消してください: \(error.localizedDescription)" }
+        }
+    }
+
+    // MARK: トリミング（頭と終わりを切る）
+
+    struct Undo { let id: UUID; let backup: URL; let meta: Meta }
+    /// 切った直後だけ「元に戻す」ができる。元のファイルは一時フォルダに置いておく
+    private(set) var undo: Undo?
+    var trimming: UUID?
+
+    func canTrim(_ r: Recording) -> Bool {
+        r.media != nil && (r.meta.status == "done" || r.meta.status == "failed") && uploadProgress[r.id] == nil && trimming == nil
+    }
+
+    /// start〜end 秒だけ残す。動画は変換せずに切り、文字起こしは行を残して時刻を詰める
+    func trim(_ id: UUID, from start: Double, to end: Double) async {
+        guard let r = item(id), let media = r.media, canTrim(r), end - start >= 1 else { return }
+        trimming = id
+        defer { trimming = nil }
+        let fm = FileManager.default
+        let backup = fm.temporaryDirectory.appending(path: "trim-\(UUID().uuidString)")
+        let out = r.folder.appending(path: ".切った途中.\(media.pathExtension)")
+        do {
+            try? fm.removeItem(at: out)
+            let asset = AVURLAsset(url: media)
+            guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+                throw DriveError.message("この動画は切れません")
+            }
+            session.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                            end: CMTime(seconds: end, preferredTimescale: 600))
+            let type: AVFileType = switch media.pathExtension.lowercased() {
+                case "mp4": .mp4
+                case "m4a": .m4a
+                case "m4v": .m4v
+                case "caf": .caf
+                case "wav": .wav
+                default: .mov
+            }
+            try await session.export(to: out, as: type)
+            let length = (try? await AVURLAsset(url: out).load(.duration).seconds) ?? (end - start)
+
+            // 元を退避してから差し替える
+            try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+            for f in [media, r.transcript, r.subtitles] where fm.fileExists(atPath: f.path) {
+                try fm.copyItem(at: f, to: backup.appending(path: f.lastPathComponent))
+            }
+            _ = try fm.replaceItemAt(media, withItemAt: out)
+            cutTranscript(r, from: start, to: end, length: length)
+            undo.map { try? fm.removeItem(at: $0.backup) }
+            undo = Undo(id: id, backup: backup, meta: r.meta)
+            update(id) {
+                $0.duration = length
+                Self.needReupload(&$0, [media.lastPathComponent, r.transcript.lastPathComponent, r.subtitles.lastPathComponent])
+            }
+            enqueueUpload(id)
+        } catch {
+            try? fm.removeItem(at: out)
+            try? fm.removeItem(at: backup)
+            message = "切れませんでした: \(error.localizedDescription)"
+        }
+    }
+
+    /// 切る前に戻す（切った直後、次に切るか閉じるまで）
+    func undoTrim() {
+        guard let u = undo, let r = item(u.id) else { return }
+        let fm = FileManager.default
+        for f in (try? fm.contentsOfDirectory(at: u.backup, includingPropertiesForKeys: nil)) ?? [] {
+            _ = try? fm.replaceItemAt(r.folder.appending(path: f.lastPathComponent), withItemAt: f)
+        }
+        try? fm.removeItem(at: u.backup)
+        undo = nil
+        let names = r.files.map(\.lastPathComponent)
+        update(u.id) {
+            $0.duration = u.meta.duration
+            Self.needReupload(&$0, names)
+        }
+        enqueueUpload(u.id)
+    }
+
+    /// 上げ直すファイルの印を外す（Drive では同じファイル ID のまま中身を書き換える）
+    private static func needReupload(_ m: inout Meta, _ names: [String]) {
+        guard var d = m.drive else { return }
+        d.done.removeAll { names.contains($0) || $0 == infoName }
+        d.uploaded = false
+        m.drive = d
+    }
+
+    /// 文字起こしは録り直さない。残す範囲の行だけ残して、時刻を start だけ前へ詰める
+    private func cutTranscript(_ r: Recording, from start: Double, to end: Double, length: Double) {
+        if let txt = try? String(contentsOf: r.transcript, encoding: .utf8) {
+            var out: [String] = []
+            for line in txt.components(separatedBy: "\n") {
+                if let t = stamp(line) {
+                    guard t >= start - 0.5, t < end else { continue }
+                    out.append("[\(hms(max(0, t - start)))]" + line.dropFirst(10))
+                } else if let range = line.range(of: #"長さ \d\d:\d\d:\d\d"#, options: .regularExpression) {
+                    out.append(line.replacingCharacters(in: range, with: "長さ \(hms(length))"))
+                } else {
+                    out.append(line)
+                }
+            }
+            try? out.joined(separator: "\n").write(to: r.transcript, atomically: true, encoding: .utf8)
+        }
+        if let srt = try? String(contentsOf: r.subtitles, encoding: .utf8) {
+            var blocks: [String] = []
+            for block in srt.components(separatedBy: "\n\n") {
+                let lines = block.components(separatedBy: "\n")
+                guard lines.count >= 3, let arrow = lines[1].range(of: " --> ") else { continue }
+                guard let a = srtSeconds(String(lines[1][..<arrow.lowerBound])),
+                      let b = srtSeconds(String(lines[1][arrow.upperBound...])), a >= start - 0.5, a < end else { continue }
+                blocks.append("\(blocks.count + 1)\n\(srtTime(max(0, a - start))) --> \(srtTime(min(b, end) - start))\n" + lines[2...].joined(separator: "\n"))
+            }
+            try? (blocks.joined(separator: "\n\n") + "\n\n").write(to: r.subtitles, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private func stamp(_ line: String) -> Double? {
+        guard line.count >= 10, line.hasPrefix("["), line[line.index(line.startIndex, offsetBy: 9)] == "]" else { return nil }
+        let p = line.dropFirst().prefix(8).split(separator: ":").compactMap { Double($0) }
+        return p.count == 3 ? p[0] * 3600 + p[1] * 60 + p[2] : nil
     }
 
     /// タグを付け直す。上がった後なら 情報.json だけ上げ直す
@@ -331,6 +458,11 @@ final class Library {
 func hms(_ sec: Double) -> String {
     let s = Int(sec.rounded())
     return String(format: "%02d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
+}
+
+private func srtSeconds(_ s: String) -> Double? {
+    let p = s.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".").split(separator: ":").compactMap { Double($0) }
+    return p.count == 3 ? p[0] * 3600 + p[1] * 60 + p[2] : nil
 }
 
 private func srtTime(_ sec: Double) -> String {
