@@ -1,0 +1,40 @@
+# xcodegen generate で Rokuga.xcodeproj を作る（.xcodeproj はコミットしない）
+name: Rokuga
+options:
+  bundleIdPrefix: io.github.ken-ty
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+targets:
+  Rokuga:
+    type: application
+    platform: iOS
+    sources: [Rokuga]
+    configFiles:
+      Debug: Config.xcconfig
+      Release: Config.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.ken-ty.rokuga
+        PRODUCT_NAME: Rokuga
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+    info:
+      path: Rokuga/Info.plist
+      properties:
+        CFBundleDisplayName: 録画
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSCameraUsageDescription: 会議や授業を動画で録るために使います
+        NSMicrophoneUsageDescription: 声を録るために使います
+        NSSpeechRecognitionUsageDescription: 録ったものを iPhone の中で文字起こしするために使います
+        UIBackgroundModes: [audio]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        ITSAppUsesNonExemptEncryption: false
+        GoogleClientID: $(GOOGLE_CLIENT_ID)
+        GoogleHostedDomain: $(GOOGLE_HOSTED_DOMAIN)

@@ -17,7 +17,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/engine"
 /usr/bin/swiftc -O -parse-as-library -target arm64-apple-macos14 \
   "$HERE/main.swift" "$HERE/obs.swift" "$HERE/importer.swift" -o "$APP/Contents/MacOS/MeetingRecorder"
 
-for f in process.py aec.py setup_obs.py rec-toggle stop-on-request.lua pyproject.toml uv.lock; do
+for f in process.py merge.py aec.py setup_obs.py rec-toggle stop-on-request.lua pyproject.toml uv.lock; do
   cp "$ROOT/engine/$f" "$APP/Contents/Resources/engine/"
 done
 chmod +x "$APP/Contents/Resources/engine/rec-toggle"

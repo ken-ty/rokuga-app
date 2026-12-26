@@ -193,6 +193,19 @@ def audio_only(video: Path, out: Path) -> Path:
     return out
 
 
+def write_info(out: Path, meta: dict, start: dt.datetime, imported: bool) -> None:
+    """iPhone 版と共通の 情報.json を置く（docs/recording-folder.md）"""
+    parts = sorted(p.name for p in out.iterdir() if p.suffix.lower() in {".mp4", ".mov", ".m4v", ".mkv", ".m4a", ".mp3", ".wav"})
+    info = {
+        "名前": meta.get("title") or DEFAULT_TITLE,
+        "録り始め": start.astimezone().isoformat(timespec="seconds"),
+        "タグ": [t for t in meta.get("tags", []) if isinstance(t, str) and t],
+        "録った端末": "取り込み" if imported else "Mac",
+        "パート": parts,
+    }
+    (out / "情報.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def handle(video: Path, dest: Path) -> None:
     start = started_at(video)
     length = duration_seconds(video)
@@ -228,6 +241,7 @@ def handle(video: Path, dest: Path) -> None:
         video.unlink()
     else:
         shutil.move(str(video), out / f"{label}{video.suffix}")
+    write_info(out, meta, start, imported)
     video.with_suffix(".json").unlink(missing_ok=True)
     shutil.rmtree(work, ignore_errors=True)
     log(f"保存しました: {out}")
