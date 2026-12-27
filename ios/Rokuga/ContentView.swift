@@ -245,6 +245,7 @@ struct DetailView: View {
     @State private var newTitle = ""
     @State private var exporting = false
     @State private var confirmDelete = false
+    @State private var cutting = false
     @State private var tags: [String] = []
 
     var body: some View {
@@ -269,6 +270,11 @@ struct DetailView: View {
                     if library.auth.signedIn && r.meta.drive?.uploaded != true && library.uploadProgress[id] == nil && r.meta.status == "done" {
                         Button("Drive に上げ直す", systemImage: "arrow.clockwise.icloud") { library.enqueueUpload(id) }
                     }
+                    Button("頭と終わりを切る", systemImage: "scissors") { player?.pause(); cutting = true }
+                        .disabled(!library.canTrim(r))
+                    if library.undo?.id == id {
+                        Button("切る前に戻す", systemImage: "arrow.uturn.backward") { player = nil; library.undoTrim() }
+                    }
                     Button("ほかの場所にも保存（フォルダごと）", systemImage: "folder.badge.plus") { exporting = true }
                         .disabled(r.meta.status == "waiting" || r.meta.status == "transcribing")
                     ShareLink(items: r.files) { Label("ほかのアプリへ送る", systemImage: "square.and.arrow.up") }
@@ -276,7 +282,9 @@ struct DetailView: View {
                         Button("もう一度文字起こしする", systemImage: "arrow.clockwise") { library.retranscribe(id) }
                     }
                 } footer: {
-                    if let p = library.uploadProgress[id] {
+                    if library.trimming == id {
+                        Text("切っています…")
+                    } else if let p = library.uploadProgress[id] {
                         Text("Google ドライブの「録画」へ上げています（\(Int(p * 100))%）。画面を閉じると止まることがあり、次に開いたときに続きから上げます。")
                     } else if r.meta.drive?.uploaded == true {
                         Text("Google ドライブの「録画 › \(r.label)」に上がっています（大きさも確かめ済み）。")
@@ -309,11 +317,11 @@ struct DetailView: View {
                     Button("削除", systemImage: "trash", role: .destructive) { confirmDelete = true }
                 } label: { Image(systemName: "ellipsis.circle") }
             }
-            .task(id: r.folder) {
+            .task(id: "\(r.folder.path)|\(r.meta.duration)") {
                 player = r.media.map { AVPlayer(url: $0) }
                 tags = r.meta.tagList
             }
-            .task(id: "\(r.folder.path)|\(r.meta.status)") {
+            .task(id: "\(r.folder.path)|\(r.meta.status)|\(r.meta.duration)") {
                 transcript = (try? String(contentsOf: r.transcript, encoding: .utf8)) ?? ""
             }
             .alert("名前を変える", isPresented: $renaming) {
@@ -323,8 +331,18 @@ struct DetailView: View {
             } message: {
                 Text("先頭の日時はそのまま残ります")
             }
-            .confirmationDialog("「\(r.meta.title)」を削除しますか？動画と文字起こしが iPhone から消え、戻せません。", isPresented: $confirmDelete, titleVisibility: .visible) {
+            .confirmationDialog(r.meta.drive?.folderID == nil
+                                ? "「\(r.meta.title)」を削除しますか？動画と文字起こしが iPhone から消え、戻せません。"
+                                : "「\(r.meta.title)」を削除しますか？iPhone から消え、Drive のフォルダはゴミ箱に入ります（Drive のゴミ箱から 30 日は戻せます）。",
+                                isPresented: $confirmDelete, titleVisibility: .visible) {
                 Button("削除", role: .destructive) { player = nil; library.delete(id); dismiss() }
+            }
+            .sheet(isPresented: $cutting) {
+                TrimView(r: r) { a, b in
+                    cutting = false
+                    player = nil
+                    Task { await library.trim(id, from: a, to: b) }
+                }
             }
             .sheet(isPresented: $exporting) {
                 FolderExporter(folder: r.folder) { _ in
@@ -415,5 +433,76 @@ struct PresetsView: View {
             }
             .onAppear { list = library.presets }
         }
+    }
+}
+
+/// 再生しながら「ここから」「ここまで」を決めて切る
+struct TrimView: View {
+    let r: Recording
+    let cut: (Double, Double) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer?
+    @State private var length: Double = 0
+    @State private var start: Double = 0
+    @State private var end: Double = 0
+    @State private var now: Double = 0
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if r.isVideo {
+                        VideoPlayer(player: player).frame(height: 220).listRowInsets(EdgeInsets())
+                    } else if let player {
+                        AudioControls(player: player)
+                    }
+                    if length > 0 {
+                        Slider(value: Binding(get: { now }, set: { now = $0; seek($0) }), in: 0...length)
+                        Text("いま \(hms(now))　/　\(hms(length))").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    row("ここから", $start) { start = min(now, end - 1) }
+                    row("ここまで", $end) { end = max(now, start + 1) }
+                } footer: {
+                    Text("残すのは \(hms(start)) から \(hms(end)) まで（\(hms(end - start))）。動画は変換せずに切るので、切れ目が 1〜2 秒ずれることがあります。文字起こしは残す範囲の行だけ残します。")
+                }
+            }
+            .navigationTitle("頭と終わりを切る")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("やめる") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("切る") { player?.pause(); cut(start, end) }
+                        .disabled(length == 0 || end - start < 1 || (start < 0.5 && end > length - 0.5))
+                }
+            }
+            .task {
+                guard let m = r.media else { return }
+                let p = AVPlayer(url: m)
+                player = p
+                length = (try? await AVURLAsset(url: m).load(.duration).seconds) ?? r.meta.duration
+                end = length
+                p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { t in
+                    MainActor.assumeIsolated { now = t.seconds }
+                }
+            }
+            .onDisappear { player?.pause() }
+        }
+    }
+
+    private func row(_ name: String, _ value: Binding<Double>, set: @escaping () -> Void) -> some View {
+        HStack {
+            Text(name)
+            Text(hms(value.wrappedValue)).monospacedDigit().foregroundStyle(.secondary)
+            Spacer()
+            Button("いまの位置にする") { set() }.buttonStyle(.bordered)
+            Button { seek(value.wrappedValue) } label: { Image(systemName: "play.circle") }.buttonStyle(.borderless)
+        }
+    }
+
+    private func seek(_ t: Double) {
+        now = t
+        player?.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 }

@@ -66,6 +66,15 @@ struct DriveUploader {
         return got.id
     }
 
+    /// フォルダを Drive のゴミ箱へ入れる（30 日は Drive から戻せる）
+    func trash(_ id: String) async throws {
+        var req = URLRequest(url: URL(string: "https://www.googleapis.com/drive/v3/files/\(id)?fields=id")!)
+        req.httpMethod = "PATCH"
+        req.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["trashed": true])
+        _ = try await send(req)
+    }
+
     // MARK: タグ.json（録画の直下）
 
     func readPresets() async throws -> Data? {
